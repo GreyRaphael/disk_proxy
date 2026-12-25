@@ -8,19 +8,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use clap::{Parser, Subcommand};
 use disk_proxy_lib::config::{TransportTuningConfig, load_host_config_from};
 use disk_proxy_lib::disk_io;
-use disk_proxy_lib::disk_session::{DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_HEARTBEAT_TIMEOUT};
 use disk_proxy_lib::disk_transport::DiskTransportConfig;
 use disk_proxy_lib::logger;
-use disk_proxy_lib::protocol::{
-    DEFAULT_NAMESPACE, DEFAULT_ZONE_NAME, normalize_namespace, normalize_zone_name,
-};
 use log::error;
 
 #[derive(Parser, Debug)]
 #[command(
     name = "disk_proxy",
     version,
-    about = "TCP-over-Disk / Windows SMB Dual-Node NAS Multi-Zone Proxy (Fixed-Slot Ring)"
+    about = "TCP-over-Disk / Windows SMB Dual-Node NAS Proxy (16-Slot Unified Ring)"
 )]
 struct Cli {
     /// Console log level (trace, debug, info, warn, error, off)
@@ -33,25 +29,17 @@ struct Cli {
 
 #[derive(Subcommand, Debug, PartialEq)]
 enum Command {
-    /// Start unified multi-zone Host proxy daemon
+    /// Start Host proxy daemon
     Host {
         /// Path to configuration file [default: disk_proxy.toml next to exe]
         #[arg(short = 'c', long = "config", value_name = "FILE")]
         config: Option<PathBuf>,
     },
-    /// Start zero-config Peer proxy daemon for a zone
+    /// Start zero-config Peer proxy daemon
     Peer {
-        /// Zone name to connect to
-        #[arg(value_name = "ZONE", default_value = DEFAULT_ZONE_NAME)]
-        zone: String,
-
         /// Shared disk / SMB UNC root directory
         #[arg(long = "root", value_name = "DIR")]
         root: PathBuf,
-
-        /// Global namespace
-        #[arg(long = "namespace", default_value = DEFAULT_NAMESPACE)]
-        namespace: String,
 
         /// Override active polling interval in milliseconds
         #[arg(long = "poll-ms", value_name = "N")]
@@ -109,31 +97,23 @@ fn build_peer_settings(
     batch_window_ms: Option<u64>,
     heartbeat_timeout_ms: Option<u64>,
 ) -> Result<(DiskTransportConfig, Duration, Duration), String> {
-    let mut cfg = TransportTuningConfig::default().to_transport_config();
+    let mut tuning = TransportTuningConfig::default();
     if let Some(ms) = poll_ms {
-        cfg.poll_interval = Duration::from_millis(ms);
-        if cfg.idle_poll_interval < cfg.poll_interval {
-            cfg.idle_poll_interval = cfg.poll_interval;
-        }
+        tuning.poll_interval_ms = ms;
     }
     if let Some(ms) = batch_window_ms {
-        cfg.batch_window = Duration::from_millis(ms);
+        tuning.batch_window_ms = ms;
     }
-    cfg.validate()?;
+    if let Some(ms) = heartbeat_timeout_ms {
+        tuning.heartbeat_timeout_ms = ms;
+    }
+    tuning.validate()?;
 
-    let heartbeat_timeout = match heartbeat_timeout_ms {
-        Some(ms) => {
-            if ms < 200 {
-                return Err(format!("--heartbeat-timeout-ms ({ms}) must be >= 200"));
-            }
-            Duration::from_millis(ms)
-        }
-        None => DEFAULT_HEARTBEAT_TIMEOUT,
-    };
-    let heartbeat_interval =
-        host_runtime::effective_heartbeat_interval(DEFAULT_HEARTBEAT_INTERVAL, heartbeat_timeout);
-
-    Ok((cfg, heartbeat_interval, heartbeat_timeout))
+    Ok((
+        tuning.to_transport_config(),
+        tuning.heartbeat_interval(),
+        tuning.heartbeat_timeout(),
+    ))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -182,7 +162,6 @@ struct ProbeReport {
     cycle: LatencyStats,
     recommended_batch_window_ms: u64,
     recommended_poll_interval_ms: u64,
-    recommended_idle_poll_interval_ms: u64,
 }
 
 fn execute_probe(
@@ -308,8 +287,6 @@ fn execute_probe(
 
     let recommended_batch_window_ms = write_p95_ms.clamp(5, 50);
     let recommended_poll_interval_ms = (read_p95_ms.saturating_mul(2)).clamp(10, 100);
-    let recommended_idle_poll_interval_ms =
-        (recommended_poll_interval_ms.saturating_mul(4)).clamp(40, 250);
 
     Ok(ProbeReport {
         slot_write,
@@ -319,7 +296,6 @@ fn execute_probe(
         cycle,
         recommended_batch_window_ms,
         recommended_poll_interval_ms,
-        recommended_idle_poll_interval_ms,
     })
 }
 
@@ -358,19 +334,16 @@ fn print_probe_report(root: &Path, iterations: usize, payload_bytes: usize, repo
     ]);
     println!();
     println!("Recommended [transport] settings:");
-    println!("  corrupt_grace_ms      = 3000");
     println!(
-        "  batch_window_ms       = {}",
+        "  batch_window_ms      = {}",
         report.recommended_batch_window_ms
     );
+    println!("  max_batch_bytes      = 524288");
     println!(
-        "  poll_interval_ms      = {}",
+        "  poll_interval_ms     = {}",
         report.recommended_poll_interval_ms
     );
-    println!(
-        "  idle_poll_interval_ms = {}",
-        report.recommended_idle_poll_interval_ms
-    );
+    println!("  heartbeat_timeout_ms = 6000");
 }
 
 #[tokio::main]
@@ -379,85 +352,36 @@ async fn main() {
 
     match cli.command {
         Command::Host { config } => {
+            let _logger = logger::init_logger(logger::host_log_basename(), &cli.log_level)
+                .expect("failed to initialize logger");
             let path = match resolve_host_config_path(config.as_deref()) {
                 Ok(p) => p,
-                Err(e) => {
-                    let _logger = logger::init_logger(
-                        &logger::host_log_basename(DEFAULT_NAMESPACE),
-                        &cli.log_level,
-                    );
-                    exit_with_error(&e);
-                }
+                Err(e) => exit_with_error(&e),
             };
             match load_host_config_from(&path) {
                 Ok((initial_content, host_config)) => {
-                    let basename = logger::host_log_basename(&host_config.namespace);
-                    let _logger = logger::init_logger(&basename, &cli.log_level)
-                        .expect("failed to initialize logger");
                     host_runtime::run_host(path, initial_content, host_config).await;
                 }
-                Err(e) => {
-                    let _logger = logger::init_logger(
-                        &logger::host_log_basename(DEFAULT_NAMESPACE),
-                        &cli.log_level,
-                    );
-                    exit_with_error(&e);
-                }
+                Err(e) => exit_with_error(&e),
             }
         }
         Command::Peer {
-            zone,
             root,
-            namespace,
             poll_ms,
             batch_window_ms,
             heartbeat_timeout_ms,
         } => {
-            let namespace = match normalize_namespace(&namespace) {
-                Ok(ns) => ns,
-                Err(e) => {
-                    let _logger = logger::init_logger("disk_proxy_peer", &cli.log_level);
-                    exit_with_error(&e);
-                }
-            };
-            let zone = match normalize_zone_name(&zone) {
-                Ok(z) => z,
-                Err(e) => {
-                    let _logger = logger::init_logger("disk_proxy_peer", &cli.log_level);
-                    exit_with_error(&e);
-                }
-            };
+            let _logger = logger::init_logger(logger::peer_log_basename(), &cli.log_level)
+                .expect("failed to initialize logger");
             if root.as_os_str().is_empty() {
-                let _logger = logger::init_logger(
-                    &logger::peer_log_basename(&namespace, &zone),
-                    &cli.log_level,
-                );
                 exit_with_error("--root must not be empty");
             }
             let (transport_cfg, hb_interval, hb_timeout) =
                 match build_peer_settings(poll_ms, batch_window_ms, heartbeat_timeout_ms) {
                     Ok(settings) => settings,
-                    Err(e) => {
-                        let _logger = logger::init_logger(
-                            &logger::peer_log_basename(&namespace, &zone),
-                            &cli.log_level,
-                        );
-                        exit_with_error(&e);
-                    }
+                    Err(e) => exit_with_error(&e),
                 };
-
-            let basename = logger::peer_log_basename(&namespace, &zone);
-            let _logger = logger::init_logger(&basename, &cli.log_level)
-                .expect("failed to initialize logger");
-            peer_runtime::run_peer(
-                root,
-                namespace,
-                zone,
-                transport_cfg,
-                hb_interval,
-                hb_timeout,
-            )
-            .await;
+            peer_runtime::run_peer(root, transport_cfg, hb_interval, hb_timeout).await;
         }
         Command::Probe {
             root,
@@ -490,7 +414,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
     use disk_proxy_lib::config::parse_host_config;
-    use disk_proxy_lib::disk_session::DiskSession;
+    use disk_proxy_lib::disk_session::{DEFAULT_HEARTBEAT_TIMEOUT, DiskSession};
     use disk_proxy_lib::listener_manager::{MappingManager, ProxyGatewayManager};
     use disk_proxy_lib::protocol::{PEER_CONN_ID_BASE, Role};
     use disk_proxy_lib::proxy::bind_tcp_listener;
@@ -500,7 +424,7 @@ mod tests {
     use tokio::time::{sleep, timeout};
 
     use super::*;
-    use crate::host_runtime::HostZoneManager;
+    use crate::host_runtime::HostRuntime;
     use crate::peer_runtime::peer_reconnect_loop;
 
     static BIN_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -560,9 +484,7 @@ mod tests {
         assert_eq!(
             peer_default.command,
             Command::Peer {
-                zone: "default".to_string(),
                 root: PathBuf::from("/mnt/nas/dp"),
-                namespace: "default".to_string(),
                 poll_ms: None,
                 batch_window_ms: None,
                 heartbeat_timeout_ms: None,
@@ -572,11 +494,8 @@ mod tests {
         let peer_full = Cli::try_parse_from([
             "disk_proxy",
             "peer",
-            "work",
             "--root",
             r"\\bgnas.csc.com.cn\share\disk_proxy",
-            "--namespace",
-            "team_a",
             "--poll-ms",
             "25",
             "--batch-window-ms",
@@ -591,9 +510,7 @@ mod tests {
         assert_eq!(
             peer_full.command,
             Command::Peer {
-                zone: "work".to_string(),
                 root: PathBuf::from(r"\\bgnas.csc.com.cn\share\disk_proxy"),
-                namespace: "team_a".to_string(),
                 poll_ms: Some(25),
                 batch_window_ms: Some(15),
                 heartbeat_timeout_ms: Some(8000),
@@ -631,8 +548,9 @@ mod tests {
             }
         );
 
-        // Peer requires --root; unknown flags rejected.
-        assert!(Cli::try_parse_from(["disk_proxy", "peer", "work"]).is_err());
+        // Peer requires --root; extra positional args and unknown flags are rejected.
+        assert!(Cli::try_parse_from(["disk_proxy", "peer"]).is_err());
+        assert!(Cli::try_parse_from(["disk_proxy", "peer", "extra", "--root", "/tmp"]).is_err());
         assert!(Cli::try_parse_from(["disk_proxy", "peer", "-c", "a.toml"]).is_err());
         assert!(
             Cli::try_parse_from(["disk_proxy", "peer", "--root", "/tmp", "--unknown-flag"])
@@ -652,14 +570,14 @@ mod tests {
         assert_eq!(def_cfg, expected_def);
         assert_eq!(def_cfg.batch_window, Duration::from_millis(5));
         assert_eq!(def_cfg.poll_interval, Duration::from_millis(10));
-        assert_eq!(def_cfg.idle_poll_interval, Duration::from_millis(40));
-        assert_eq!(def_hb_int, DEFAULT_HEARTBEAT_INTERVAL);
+        assert_eq!(def_cfg.idle_poll_interval(), Duration::from_millis(40));
+        assert_eq!(def_hb_int, Duration::from_millis(1000));
         assert_eq!(def_hb_to, DEFAULT_HEARTBEAT_TIMEOUT);
 
         let (cfg, hb_int, hb_to) =
             build_peer_settings(Some(80), Some(20), Some(9000)).expect("valid peer settings");
         assert_eq!(cfg.poll_interval, Duration::from_millis(80));
-        assert_eq!(cfg.idle_poll_interval, Duration::from_millis(80));
+        assert_eq!(cfg.idle_poll_interval(), Duration::from_millis(200));
         assert_eq!(cfg.batch_window, Duration::from_millis(20));
         assert_eq!(hb_to, Duration::from_millis(9000));
         assert_eq!(hb_int, Duration::from_millis(1000));
@@ -675,7 +593,6 @@ mod tests {
         let report = execute_probe(tmp.path(), 5, 4096).expect("slot probe succeeds");
         assert!(report.recommended_batch_window_ms >= 5);
         assert!(report.recommended_poll_interval_ms >= 10);
-        assert!(report.recommended_idle_poll_interval_ms >= 40);
 
         let leftovers: Vec<_> = fs::read_dir(tmp.path())
             .unwrap()
@@ -738,38 +655,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_multi_zone_host_and_peer_runtime_hot_reload_and_recovery() {
+    async fn test_host_and_peer_runtime_config_sync_hot_reload_and_recovery() {
         let root = TempRoot::new("runtime_e2e");
         let root_str = root.path().to_string_lossy().replace('\\', "\\\\");
 
-        let work_echo = spawn_tagged_echo(b"WORK:").await;
+        let fwd_echo = spawn_tagged_echo(b"FWD:").await;
         let rev_echo = spawn_tagged_echo(b"REV:").await;
-        let extra_echo = spawn_tagged_echo(b"EXTRA:").await;
+        let extra_fwd_echo = spawn_tagged_echo(b"EXTRA_FWD:").await;
+        let extra_rev_echo = spawn_tagged_echo(b"EXTRA_REV:").await;
 
-        let work_host_port = reserve_free_port().await;
-        let work_rev_port = reserve_free_port().await;
-        let extra_host_port = reserve_free_port().await;
+        let fwd_port = reserve_free_port().await;
+        let rev_port = reserve_free_port().await;
+        let extra_fwd_port = reserve_free_port().await;
+        let extra_rev_port = reserve_free_port().await;
 
         let base_toml = format!(
             r#"
 root_dir = "{root_str}"
-namespace = "rt_test"
 
 [transport]
 batch_window_ms = 2
 poll_interval_ms = 5
-idle_poll_interval_ms = 15
-heartbeat_interval_ms = 150
 heartbeat_timeout_ms = 800
-takeover_quiesce_ms = 20
 
-[zones.work]
-[[zones.work.mappings]]
-host_addr = "127.0.0.1:{work_host_port}"
-peer_addr = "{work_echo}"
-[[zones.work.mappings]]
+[[mappings]]
+host_addr = "127.0.0.1:{fwd_port}"
+peer_addr = "{fwd_echo}"
+
+[[mappings]]
 host_addr = "{rev_echo}"
-peer_addr = "127.0.0.1:{work_rev_port}"
+peer_addr = "127.0.0.1:{rev_port}"
 direction = "peer_to_host"
 "#
         );
@@ -779,26 +694,21 @@ direction = "peer_to_host"
         let hb_interval = cfg.transport.heartbeat_interval();
         let hb_timeout = cfg.transport.heartbeat_timeout();
 
-        let mut host_mgr = HostZoneManager::start_initial(&cfg)
+        let mut host_rt = HostRuntime::start_initial(&cfg)
             .await
             .expect("start_initial failed");
 
-        let spawn_peer = |zone: &str| {
+        let spawn_peer = || {
             let root_p = root.path().to_path_buf();
-            let ns = "rt_test".to_string();
-            let z = zone.to_string();
             let tcfg = peer_transport_cfg.clone();
             let (stop_tx, stop_rx) = watch::channel(false);
             let handle = tokio::spawn(async move {
                 let (eng_tx, eng_rx) = watch::channel(None);
                 let cid = Arc::new(AtomicU32::new(PEER_CONN_ID_BASE));
-                let mut mm =
-                    MappingManager::empty(Role::Peer, z.clone(), eng_rx.clone(), cid.clone());
-                let mut pm = ProxyGatewayManager::empty(Role::Peer, z.clone(), eng_rx, cid);
+                let mut mm = MappingManager::empty(Role::Peer, eng_rx.clone(), cid.clone());
+                let mut pm = ProxyGatewayManager::empty(Role::Peer, eng_rx, cid);
                 peer_reconnect_loop(
                     root_p,
-                    ns,
-                    z,
                     tcfg,
                     hb_interval,
                     hb_timeout,
@@ -814,78 +724,76 @@ direction = "peer_to_host"
             (stop_tx, handle)
         };
 
-        let (work_stop, work_handle) = spawn_peer("work");
+        let (peer_stop, peer_handle) = spawn_peer();
 
         // Forward and reverse mappings (pushed via ConfigSync) work end-to-end.
-        wait_for_echo(&format!("127.0.0.1:{work_host_port}"), b"hi", b"WORK:hi")
+        wait_for_echo(&format!("127.0.0.1:{fwd_port}"), b"hi", b"FWD:hi")
             .await
             .unwrap();
-        wait_for_echo(&format!("127.0.0.1:{work_rev_port}"), b"back", b"REV:back")
+        wait_for_echo(&format!("127.0.0.1:{rev_port}"), b"back", b"REV:back")
             .await
             .unwrap();
 
-        // Hot-reload adds a new zone `extra` without restarting Host.
+        // Hot-reload adds both a new Host forward mapping and a new Peer reverse mapping
+        // (pushed live via ConfigSync) without restarting Host or Peer.
         let expanded_toml = format!(
             r#"
 {base_toml}
-[zones.extra]
-[[zones.extra.mappings]]
-host_addr = "127.0.0.1:{extra_host_port}"
-peer_addr = "{extra_echo}"
+[[mappings]]
+host_addr = "127.0.0.1:{extra_fwd_port}"
+peer_addr = "{extra_fwd_echo}"
+
+[[mappings]]
+host_addr = "{extra_rev_echo}"
+peer_addr = "127.0.0.1:{extra_rev_port}"
+direction = "peer_to_host"
 "#
         );
         let cfg2 = parse_host_config(&expanded_toml).unwrap();
-        host_mgr.reconcile(&cfg2).await;
-        let (extra_stop, extra_handle) = spawn_peer("extra");
-        wait_for_echo(&format!("127.0.0.1:{extra_host_port}"), b"ok", b"EXTRA:ok")
+        host_rt.reconcile(&cfg2).await;
+
+        wait_for_echo(
+            &format!("127.0.0.1:{extra_fwd_port}"),
+            b"ok",
+            b"EXTRA_FWD:ok",
+        )
+        .await
+        .unwrap();
+        wait_for_echo(
+            &format!("127.0.0.1:{extra_rev_port}"),
+            b"sync",
+            b"EXTRA_REV:sync",
+        )
+        .await
+        .unwrap();
+
+        // Gracefully stop Peer -> Host resets session -> new Peer attaches cleanly.
+        peer_stop.send_replace(true);
+        let _ = timeout(Duration::from_secs(5), peer_handle).await;
+
+        let (peer_stop2, peer_handle2) = spawn_peer();
+        wait_for_echo(&format!("127.0.0.1:{fwd_port}"), b"reborn", b"FWD:reborn")
             .await
             .unwrap();
 
-        // Gracefully stop work Peer -> Host resets work zone -> new work Peer attaches cleanly
-        // while `extra` stays uninterrupted.
-        work_stop.send_replace(true);
-        let _ = timeout(Duration::from_secs(5), work_handle).await;
-        wait_for_echo(
-            &format!("127.0.0.1:{extra_host_port}"),
-            b"still",
-            b"EXTRA:still",
-        )
-        .await
-        .unwrap();
-
-        let (work_stop2, work_handle2) = spawn_peer("work");
-        wait_for_echo(
-            &format!("127.0.0.1:{work_host_port}"),
-            b"reborn",
-            b"WORK:reborn",
-        )
-        .await
-        .unwrap();
-
         // Simulate abrupt Peer crash (abort without PEER_STOPPING) -> immediate reconnect via
         // PEER_RECONNECT_REQ restores connectivity cleanly.
-        work_handle2.abort();
-        let _ = work_handle2.await;
-        drop(work_stop2);
-        let (work_stop3, work_handle3) = spawn_peer("work");
-        wait_for_echo(
-            &format!("127.0.0.1:{work_host_port}"),
-            b"healed",
-            b"WORK:healed",
-        )
-        .await
-        .unwrap();
+        peer_handle2.abort();
+        let _ = peer_handle2.await;
+        drop(peer_stop2);
+        let (peer_stop3, peer_handle3) = spawn_peer();
+        wait_for_echo(&format!("127.0.0.1:{fwd_port}"), b"healed", b"FWD:healed")
+            .await
+            .unwrap();
 
-        work_stop3.send_replace(true);
-        extra_stop.send_replace(true);
-        let _ = timeout(Duration::from_secs(5), work_handle3).await;
-        let _ = timeout(Duration::from_secs(5), extra_handle).await;
-        host_mgr.shutdown().await;
+        peer_stop3.send_replace(true);
+        let _ = timeout(Duration::from_secs(5), peer_handle3).await;
+        host_rt.shutdown().await;
     }
 
     #[tokio::test]
-    async fn test_peer_reconnects_after_zone_wipe_and_fresh_host_at_same_gen() {
-        let root = TempRoot::new("zone_wipe_reconnect");
+    async fn test_peer_reconnects_after_dir_wipe_and_fresh_host_at_same_gen() {
+        let root = TempRoot::new("dir_wipe_reconnect");
         let root_str = root.path().to_string_lossy().replace('\\', "\\\\");
         let echo_addr = spawn_tagged_echo(b"WIPE:").await;
         let host_port = reserve_free_port().await;
@@ -893,18 +801,13 @@ peer_addr = "{extra_echo}"
         let toml_cfg = format!(
             r#"
 root_dir = "{root_str}"
-namespace = "wipe_ns"
 
 [transport]
 batch_window_ms = 2
 poll_interval_ms = 5
-idle_poll_interval_ms = 15
-heartbeat_interval_ms = 120
 heartbeat_timeout_ms = 600
-takeover_quiesce_ms = 20
 
-[zones.main]
-[[zones.main.mappings]]
+[[mappings]]
 host_addr = "127.0.0.1:{host_port}"
 peer_addr = "{echo_addr}"
 "#
@@ -914,21 +817,17 @@ peer_addr = "{echo_addr}"
         let hb_interval = cfg.transport.heartbeat_interval();
         let hb_timeout = cfg.transport.heartbeat_timeout();
 
-        let mut host_mgr_1 = HostZoneManager::start_initial(&cfg).await.unwrap();
-        let zone_dir = disk_io::zone_dir(root.path(), "wipe_ns", "main");
+        let host_rt_1 = HostRuntime::start_initial(&cfg).await.unwrap();
 
         let (peer_stop, peer_stop_rx) = watch::channel(false);
         let root_p = root.path().to_path_buf();
         let peer_handle = tokio::spawn(async move {
             let (eng_tx, eng_rx) = watch::channel(None);
             let cid = Arc::new(AtomicU32::new(PEER_CONN_ID_BASE));
-            let mut mm =
-                MappingManager::empty(Role::Peer, "main".to_string(), eng_rx.clone(), cid.clone());
-            let mut pm = ProxyGatewayManager::empty(Role::Peer, "main".to_string(), eng_rx, cid);
+            let mut mm = MappingManager::empty(Role::Peer, eng_rx.clone(), cid.clone());
+            let mut pm = ProxyGatewayManager::empty(Role::Peer, eng_rx, cid);
             peer_reconnect_loop(
                 root_p,
-                "wipe_ns".to_string(),
-                "main".to_string(),
                 transport_cfg,
                 hb_interval,
                 hb_timeout,
@@ -946,16 +845,20 @@ peer_addr = "{echo_addr}"
         wait_for_echo(&format!("127.0.0.1:{host_port}"), b"v1", b"WIPE:v1")
             .await
             .unwrap();
-        let meta1 = DiskSession::read_session_meta(&zone_dir).unwrap().unwrap();
+        let meta1 = DiskSession::read_session_meta(root.path())
+            .unwrap()
+            .unwrap();
         assert_eq!(meta1.session_gen, 1);
 
-        // Shut down Host, wipe the entire zone_dir, and start a fresh Host (again at gen=1,
+        // Shut down Host, wipe the entire root_dir, and start a fresh Host (again at gen=1,
         // but with a brand-new host_epoch).
-        host_mgr_1.shutdown().await;
-        fs::remove_dir_all(&zone_dir).unwrap();
+        host_rt_1.shutdown().await;
+        fs::remove_dir_all(root.path()).unwrap();
 
-        let mut host_mgr_2 = HostZoneManager::start_initial(&cfg).await.unwrap();
-        let meta2 = DiskSession::read_session_meta(&zone_dir).unwrap().unwrap();
+        let host_rt_2 = HostRuntime::start_initial(&cfg).await.unwrap();
+        let meta2 = DiskSession::read_session_meta(root.path())
+            .unwrap()
+            .unwrap();
         assert_eq!(meta2.session_gen, 1);
         assert_ne!(meta2.host_epoch, meta1.host_epoch);
 
@@ -966,6 +869,6 @@ peer_addr = "{echo_addr}"
 
         peer_stop.send_replace(true);
         let _ = timeout(Duration::from_secs(5), peer_handle).await;
-        host_mgr_2.shutdown().await;
+        host_rt_2.shutdown().await;
     }
 }

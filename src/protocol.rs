@@ -5,12 +5,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use bytes::Bytes;
 
-/// Default namespace and zone name used when omitted in single-zone deployments.
-pub const DEFAULT_NAMESPACE: &str = "default";
-pub const DEFAULT_ZONE_NAME: &str = "default";
-pub const MAX_NAMESPACE_LEN: usize = 32;
-pub const MAX_ZONE_NAME_LEN: usize = 64;
-
 /// Reserved connection ID for control-plane `ConfigSync` frames (`next_conn_id` never allocates 0).
 pub const CONFIG_SYNC_CONN_ID: u32 = 0;
 
@@ -82,39 +76,6 @@ pub fn crc32_ieee_update(crc: u32, data: &[u8]) -> u32 {
 /// Compute the IEEE 802.3 CRC32 checksum of `data`.
 pub fn crc32_ieee(data: &[u8]) -> u32 {
     crc32_ieee_update(0, data)
-}
-
-/// Validate and normalize an identifier (namespace or zone name) to lowercase ASCII `[a-z0-9_-]`.
-fn normalize_identifier(raw: &str, max_len: usize, label: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(format!("{label} must not be empty"));
-    }
-    if trimmed.len() > max_len {
-        return Err(format!(
-            "{label} length exceeds limit ({} > {max_len}): {trimmed}",
-            trimmed.len()
-        ));
-    }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Err(format!(
-            "{label} may only contain ASCII letters, digits, '-' or '_': {trimmed}"
-        ));
-    }
-    Ok(trimmed.to_ascii_lowercase())
-}
-
-/// Validate and normalize a namespace (`1..=32` ASCII alphanumeric/`-`/`_`, lowercased).
-pub fn normalize_namespace(raw: &str) -> Result<String, String> {
-    normalize_identifier(raw, MAX_NAMESPACE_LEN, "namespace")
-}
-
-/// Validate and normalize a zone name (`1..=64` ASCII alphanumeric/`-`/`_`, lowercased).
-pub fn normalize_zone_name(raw: &str) -> Result<String, String> {
-    normalize_identifier(raw, MAX_ZONE_NAME_LEN, "zone")
 }
 
 /// Endpoint role in the dual-node disk transport.
@@ -708,34 +669,6 @@ mod tests {
     }
 
     #[test]
-    fn test_identifier_normalization() {
-        assert_eq!(normalize_namespace("Default").unwrap(), "default");
-        assert_eq!(normalize_namespace("  prod_01-US  ").unwrap(), "prod_01-us");
-        assert_eq!(
-            normalize_namespace(&"a".repeat(MAX_NAMESPACE_LEN)).unwrap(),
-            "a".repeat(MAX_NAMESPACE_LEN)
-        );
-        assert!(normalize_namespace("").is_err());
-        assert!(normalize_namespace("   ").is_err());
-        assert!(normalize_namespace("bad/ns").is_err());
-        assert!(normalize_namespace("bad\\ns").is_err());
-        assert!(normalize_namespace("bad.ns").is_err());
-        assert!(normalize_namespace("bad ns").is_err());
-        assert!(normalize_namespace(&"n".repeat(MAX_NAMESPACE_LEN + 1)).is_err());
-
-        assert_eq!(normalize_zone_name("Work").unwrap(), "work");
-        assert_eq!(normalize_zone_name("  dev_01-cn ").unwrap(), "dev_01-cn");
-        assert_eq!(
-            normalize_zone_name(&"z".repeat(MAX_ZONE_NAME_LEN)).unwrap(),
-            "z".repeat(MAX_ZONE_NAME_LEN)
-        );
-        assert!(normalize_zone_name("").is_err());
-        assert!(normalize_zone_name("zone/a").is_err());
-        assert!(normalize_zone_name("zone a").is_err());
-        assert!(normalize_zone_name(&"z".repeat(MAX_ZONE_NAME_LEN + 1)).is_err());
-    }
-
-    #[test]
     fn test_role_msg_type_and_close_reason() {
         assert_eq!(Role::Host.to_string(), "Host");
         assert_eq!(Role::Peer.to_string(), "Peer");
@@ -854,7 +787,7 @@ mod tests {
             Frame::new(
                 CONFIG_SYNC_CONN_ID,
                 MsgType::ConfigSync,
-                b"{\"zones\":[]}".as_slice(),
+                b"{\"peer_proxies\":[]}".as_slice(),
             ),
             Frame::new(1, MsgType::Connect, b"127.0.0.1:8080".as_slice()),
             Frame::new(1, MsgType::Connected, Bytes::new()),

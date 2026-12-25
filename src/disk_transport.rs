@@ -41,10 +41,8 @@ pub struct DiskTransportConfig {
     pub max_batch_bytes: usize,
     /// Active polling interval when traffic is flowing.
     pub poll_interval: Duration,
-    /// Relaxed polling interval when the channel is idle.
-    pub idle_poll_interval: Duration,
-    /// Grace window for transient torn mid-write reads before escalating to fatal corruption.
-    pub corrupt_grace: Duration,
+    /// Internal torn-read grace window (not exposed as a user config knob; overridable in tests).
+    corrupt_grace: Duration,
 }
 
 impl Default for DiskTransportConfig {
@@ -53,16 +51,44 @@ impl Default for DiskTransportConfig {
             batch_window: Duration::from_millis(5),
             max_batch_bytes: 512 * 1024,
             poll_interval: Duration::from_millis(10),
-            idle_poll_interval: Duration::from_millis(40),
             corrupt_grace: DEFAULT_CORRUPT_GRACE,
         }
     }
 }
 
 impl DiskTransportConfig {
+    /// Construct a transport config with explicit user tuning parameters and default internal grace.
+    pub fn new(batch_window: Duration, max_batch_bytes: usize, poll_interval: Duration) -> Self {
+        Self {
+            batch_window,
+            max_batch_bytes,
+            poll_interval,
+            corrupt_grace: DEFAULT_CORRUPT_GRACE,
+        }
+    }
+
     /// Default ring slot count (`16`).
     pub const fn slots(&self) -> usize {
         RING_SLOTS
+    }
+
+    /// Derived relaxed polling interval when the channel is idle.
+    pub fn idle_poll_interval(&self) -> Duration {
+        self.poll_interval
+            .saturating_mul(4)
+            .clamp(Duration::from_millis(40), Duration::from_millis(200))
+            .max(self.poll_interval)
+    }
+
+    /// Internal torn-read grace period before escalating decode errors to fatal corruption.
+    pub fn corrupt_grace(&self) -> Duration {
+        self.corrupt_grace
+    }
+
+    /// Override the internal torn-read grace period (primarily for fast unit/integration tests).
+    pub fn with_corrupt_grace(mut self, grace: Duration) -> Self {
+        self.corrupt_grace = grace;
+        self
     }
 
     /// Validate configuration invariants.
@@ -90,12 +116,6 @@ impl DiskTransportConfig {
         }
         if self.poll_interval.is_zero() {
             return Err("poll_interval must be > 0".to_string());
-        }
-        if self.idle_poll_interval < self.poll_interval {
-            return Err(format!(
-                "idle_poll_interval ({:?}) must be >= poll_interval ({:?})",
-                self.idle_poll_interval, self.poll_interval
-            ));
         }
         Ok(())
     }
@@ -545,27 +565,48 @@ mod tests {
         let cfg = DiskTransportConfig::default();
         assert_eq!(cfg.slots(), RING_SLOTS);
         assert_eq!(RING_SLOTS, 16);
-        assert_eq!(cfg.corrupt_grace, Duration::from_secs(3));
+        assert_eq!(cfg.corrupt_grace(), Duration::from_secs(3));
         assert_eq!(cfg.batch_window, Duration::from_millis(5));
         assert_eq!(cfg.max_batch_bytes, 512 * 1024);
         assert_eq!(cfg.poll_interval, Duration::from_millis(10));
-        assert_eq!(cfg.idle_poll_interval, Duration::from_millis(40));
+        assert_eq!(cfg.idle_poll_interval(), Duration::from_millis(40));
         assert!(cfg.validate().is_ok());
 
-        let mut bad = cfg.clone();
-        bad.corrupt_grace = Duration::ZERO;
+        // Derived idle_poll_interval scales 4x clamped to [40ms, 200ms] (and >= poll_interval).
+        let fast = DiskTransportConfig::new(
+            Duration::from_millis(2),
+            512 * 1024,
+            Duration::from_millis(5),
+        );
+        assert_eq!(fast.idle_poll_interval(), Duration::from_millis(40));
+        let mid = DiskTransportConfig::new(
+            Duration::from_millis(5),
+            512 * 1024,
+            Duration::from_millis(30),
+        );
+        assert_eq!(mid.idle_poll_interval(), Duration::from_millis(120));
+        let slow = DiskTransportConfig::new(
+            Duration::from_millis(5),
+            512 * 1024,
+            Duration::from_millis(80),
+        );
+        assert_eq!(slow.idle_poll_interval(), Duration::from_millis(200));
+        let very_slow = DiskTransportConfig::new(
+            Duration::from_millis(5),
+            512 * 1024,
+            Duration::from_millis(250),
+        );
+        assert_eq!(very_slow.idle_poll_interval(), Duration::from_millis(250));
+
+        let bad = cfg.clone().with_corrupt_grace(Duration::ZERO);
         assert!(bad.validate().is_err());
 
         let mut bad = cfg.clone();
         bad.max_batch_bytes = FRAME_HEADER_LEN - 1;
         assert!(bad.validate().is_err());
 
-        let mut bad = cfg.clone();
-        bad.poll_interval = Duration::ZERO;
-        assert!(bad.validate().is_err());
-
         let mut bad = cfg;
-        bad.idle_poll_interval = Duration::from_millis(5);
+        bad.poll_interval = Duration::ZERO;
         assert!(bad.validate().is_err());
     }
 
@@ -694,10 +735,7 @@ mod tests {
     fn test_ring_torn_read_recovery_and_corrupt_grace_escalation() {
         let tmp = TempDir::new("ring_torn");
         let dir = tmp.path().to_path_buf();
-        let cfg = DiskTransportConfig {
-            corrupt_grace: Duration::from_millis(60),
-            ..DiskTransportConfig::default()
-        };
+        let cfg = DiskTransportConfig::default().with_corrupt_grace(Duration::from_millis(60));
         preallocate_ring_dir(&dir, 4, 3);
 
         let mut reader = SlotRingReader::with_slots(dir.clone(), 3, cfg, 4);

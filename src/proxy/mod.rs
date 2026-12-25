@@ -17,7 +17,7 @@ use tokio::sync::watch;
 
 use crate::tunnel_async::TunnelAsyncEngine;
 
-/// 监听器获取当前活跃隧道引擎的通道接收端：Host 为静态/按区重建引擎，Peer 随重连动态替换。
+/// 监听器获取当前活跃隧道引擎的通道接收端：Host 随会话重建替换，Peer 随重连动态替换。
 pub type EngineRx = watch::Receiver<Option<Arc<TunnelAsyncEngine>>>;
 
 /// 为静态固定的隧道引擎构造 [`EngineRx`]。
@@ -159,13 +159,11 @@ pub(crate) mod test_helpers {
     }
 
     pub(crate) fn fast_test_transport_config() -> DiskTransportConfig {
-        DiskTransportConfig {
-            batch_window: Duration::from_millis(2),
-            max_batch_bytes: 512 * 1024,
-            poll_interval: Duration::from_millis(5),
-            idle_poll_interval: Duration::from_millis(10),
-            ..DiskTransportConfig::default()
-        }
+        DiskTransportConfig::new(
+            Duration::from_millis(2),
+            512 * 1024,
+            Duration::from_millis(5),
+        )
     }
 
     pub(crate) fn linked_engines(
@@ -178,8 +176,8 @@ pub(crate) mod test_helpers {
     ) {
         let dir = TestDir::new(tag);
         let cfg = fast_test_transport_config();
-        let host = DiskSession::new_host(dir.path(), "default", "test", Duration::ZERO).unwrap();
-        let peer = DiskSession::attach(dir.path(), "default", "test", 0).unwrap();
+        let host = DiskSession::new_host(dir.path(), Duration::ZERO).unwrap();
+        let peer = DiskSession::attach(dir.path(), 0).unwrap();
         let (host_engine, _) = TunnelAsyncEngine::new(host, cfg.clone());
         let (peer_engine, unhandled) = TunnelAsyncEngine::new(peer, cfg);
         (dir, host_engine, peer_engine, unhandled)

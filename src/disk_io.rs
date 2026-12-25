@@ -13,19 +13,14 @@ const SMB_RETRY_MAX_MS: u64 = 50;
 const FIXED_RECORD_MAX_RETRIES: u32 = 6;
 const FIXED_RECORD_RETRY_MS: u64 = 5;
 
-/// Return the zone root directory: `<root>/<namespace>/<zone>`.
-pub fn zone_dir(root: &Path, namespace: &str, zone: &str) -> PathBuf {
-    root.join(namespace).join(zone)
+/// Return the Host-to-Peer ring directory: `<root>/h2p`.
+pub fn h2p_dir(root: &Path) -> PathBuf {
+    root.join("h2p")
 }
 
-/// Return the Host-to-Peer ring directory: `<base_dir>/h2p`.
-pub fn h2p_dir(base_dir: &Path) -> PathBuf {
-    base_dir.join("h2p")
-}
-
-/// Return the Peer-to-Host ring directory: `<base_dir>/p2h`.
-pub fn p2h_dir(base_dir: &Path) -> PathBuf {
-    base_dir.join("p2h")
+/// Return the Peer-to-Host ring directory: `<root>/p2h`.
+pub fn p2h_dir(root: &Path) -> PathBuf {
+    root.join("p2h")
 }
 
 /// Return the slot file path: `<dir>/slot_{idx:02}.bin`.
@@ -38,19 +33,19 @@ pub fn ack_file_path(dir: &Path) -> PathBuf {
     dir.join("ack.bin")
 }
 
-/// Return the fixed binary session metadata path: `<base_dir>/session.bin`.
-pub fn session_meta_path(base_dir: &Path) -> PathBuf {
-    base_dir.join("session.bin")
+/// Return the fixed binary session metadata path: `<root>/session.bin`.
+pub fn session_meta_path(root: &Path) -> PathBuf {
+    root.join("session.bin")
 }
 
-/// Return the Host-exclusive fixed binary heartbeat path: `<base_dir>/hb_host.bin`.
-pub fn host_heartbeat_path(base_dir: &Path) -> PathBuf {
-    base_dir.join("hb_host.bin")
+/// Return the Host-exclusive fixed binary heartbeat path: `<root>/hb_host.bin`.
+pub fn host_heartbeat_path(root: &Path) -> PathBuf {
+    root.join("hb_host.bin")
 }
 
-/// Return the Peer-exclusive fixed binary heartbeat path: `<base_dir>/hb_peer.bin`.
-pub fn peer_heartbeat_path(base_dir: &Path) -> PathBuf {
-    base_dir.join("hb_peer.bin")
+/// Return the Peer-exclusive fixed binary heartbeat path: `<root>/hb_peer.bin`.
+pub fn peer_heartbeat_path(root: &Path) -> PathBuf {
+    root.join("hb_peer.bin")
 }
 
 #[cfg(windows)]
@@ -398,36 +393,34 @@ mod tests {
 
     #[test]
     fn test_path_helpers() {
-        let root = Path::new("/nas/share");
-        let zd = zone_dir(root, "prod", "zone_a");
-        assert_eq!(zd, PathBuf::from("/nas/share/prod/zone_a"));
+        let root = Path::new("/nas/share/disk_proxy");
         assert_eq!(
-            session_meta_path(&zd),
-            PathBuf::from("/nas/share/prod/zone_a/session.bin")
+            session_meta_path(root),
+            PathBuf::from("/nas/share/disk_proxy/session.bin")
         );
         assert_eq!(
-            host_heartbeat_path(&zd),
-            PathBuf::from("/nas/share/prod/zone_a/hb_host.bin")
+            host_heartbeat_path(root),
+            PathBuf::from("/nas/share/disk_proxy/hb_host.bin")
         );
         assert_eq!(
-            peer_heartbeat_path(&zd),
-            PathBuf::from("/nas/share/prod/zone_a/hb_peer.bin")
+            peer_heartbeat_path(root),
+            PathBuf::from("/nas/share/disk_proxy/hb_peer.bin")
         );
-        let h2p = h2p_dir(&zd);
-        let p2h = p2h_dir(&zd);
-        assert_eq!(h2p, PathBuf::from("/nas/share/prod/zone_a/h2p"));
-        assert_eq!(p2h, PathBuf::from("/nas/share/prod/zone_a/p2h"));
+        let h2p = h2p_dir(root);
+        let p2h = p2h_dir(root);
+        assert_eq!(h2p, PathBuf::from("/nas/share/disk_proxy/h2p"));
+        assert_eq!(p2h, PathBuf::from("/nas/share/disk_proxy/p2h"));
         assert_eq!(
             slot_path(&h2p, 0),
-            PathBuf::from("/nas/share/prod/zone_a/h2p/slot_00.bin")
+            PathBuf::from("/nas/share/disk_proxy/h2p/slot_00.bin")
         );
         assert_eq!(
             slot_path(&p2h, 15),
-            PathBuf::from("/nas/share/prod/zone_a/p2h/slot_15.bin")
+            PathBuf::from("/nas/share/disk_proxy/p2h/slot_15.bin")
         );
         assert_eq!(
             ack_file_path(&h2p),
-            PathBuf::from("/nas/share/prod/zone_a/h2p/ack.bin")
+            PathBuf::from("/nas/share/disk_proxy/h2p/ack.bin")
         );
     }
 

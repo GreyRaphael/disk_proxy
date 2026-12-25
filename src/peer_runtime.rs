@@ -5,7 +5,6 @@ use std::sync::atomic::AtomicU32;
 use std::time::{Duration, Instant};
 
 use disk_proxy_lib::config::PeerRuntimeConfig;
-use disk_proxy_lib::disk_io;
 use disk_proxy_lib::disk_session::{DiskSession, HeartbeatTracker, STATUS_READY, generate_epoch};
 use disk_proxy_lib::disk_transport::DiskTransportConfig;
 use disk_proxy_lib::listener_manager::{MappingManager, ProxyGatewayManager};
@@ -17,14 +16,13 @@ use log::{error, info, warn};
 use tokio::sync::watch;
 use tokio::time::sleep;
 
-use crate::host_runtime::{effective_heartbeat_interval, wait_stopped};
+use crate::host_runtime::wait_stopped;
 
 const PEER_WATCHDOG_MAX_INTERVAL: Duration = Duration::from_millis(250);
 const PEER_ATTACH_POLL_MIN: Duration = Duration::from_millis(25);
 const PEER_ATTACH_POLL_MAX: Duration = Duration::from_millis(200);
 
 async fn apply_peer_runtime_config(
-    zone: &str,
     payload: &[u8],
     mapping_manager: &mut MappingManager,
     proxy_manager: &mut ProxyGatewayManager,
@@ -32,14 +30,14 @@ async fn apply_peer_runtime_config(
     let runtime = match PeerRuntimeConfig::decode_json(payload) {
         Ok(cfg) => cfg,
         Err(e) => {
-            error!("[Peer][zone:{zone}] Failed to decode Host ConfigSync: {e}");
+            error!("[Peer] Failed to decode Host ConfigSync: {e}");
             return;
         }
     };
     let parsed_proxies = match runtime.parsed_proxies() {
         Ok(p) => p,
         Err(e) => {
-            error!("[Peer][zone:{zone}] Failed to parse peer_proxies from ConfigSync: {e}");
+            error!("[Peer] Failed to parse peer_proxies from ConfigSync: {e}");
             return;
         }
     };
@@ -50,7 +48,7 @@ async fn apply_peer_runtime_config(
     let proxy_summary = proxy_manager.reconcile_gateways(&parsed_proxies).await;
 
     info!(
-        "[Peer][zone:{zone}] Applied Host ConfigSync: reverse_mappings(+{}/~{}/-{}/!{}), peer_proxies(+{}/~{}/-{}/!{})",
+        "[Peer] Applied Host ConfigSync: reverse_mappings(+{}/~{}/-{}/!{}), peer_proxies(+{}/~{}/-{}/!{})",
         map_summary.added,
         map_summary.updated,
         map_summary.removed,
@@ -62,49 +60,38 @@ async fn apply_peer_runtime_config(
     );
 }
 
-/// Run the zero-config Peer daemon for `(root_dir, namespace, zone)` until Ctrl+C.
+/// Run the zero-config Peer daemon for `root_dir` until Ctrl+C.
 pub(crate) async fn run_peer(
     root_dir: PathBuf,
-    namespace: String,
-    zone: String,
     transport_cfg: DiskTransportConfig,
     heartbeat_interval: Duration,
     heartbeat_timeout: Duration,
 ) {
-    let zone_dir = disk_io::zone_dir(&root_dir, &namespace, &zone);
     info!(
-        "Starting zero-config Peer: zone={zone}, namespace={namespace}, zone_dir={} (waiting for Host ConfigSync)",
-        zone_dir.display()
+        "Starting zero-config Peer: root_dir={} (waiting for Host ConfigSync)",
+        root_dir.display()
     );
 
     let (engine_tx, engine_rx) = watch::channel::<Option<Arc<TunnelAsyncEngine>>>(None);
     let next_conn_id = Arc::new(AtomicU32::new(PEER_CONN_ID_BASE));
-    let mut mapping_manager = MappingManager::empty(
-        Role::Peer,
-        zone.clone(),
-        engine_rx.clone(),
-        next_conn_id.clone(),
-    );
-    let mut proxy_manager =
-        ProxyGatewayManager::empty(Role::Peer, zone.clone(), engine_rx, next_conn_id);
+    let mut mapping_manager =
+        MappingManager::empty(Role::Peer, engine_rx.clone(), next_conn_id.clone());
+    let mut proxy_manager = ProxyGatewayManager::empty(Role::Peer, engine_rx, next_conn_id);
 
     let (stop_tx, stop_rx) = watch::channel(false);
 
     // Spawn a signal task that flips `stop_tx` so `peer_reconnect_loop` always exits through its
     // graceful teardown path (publishing `PEER_STOPPING` via `spawn_blocking`).
     let stop_tx_sig = stop_tx.clone();
-    let zone_sig = zone.clone();
     let sig_task = tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
-            info!("[Peer][zone:{zone_sig}] Received shutdown signal (Ctrl+C), stopping...");
+            info!("[Peer] Received shutdown signal (Ctrl+C), stopping...");
             stop_tx_sig.send_replace(true);
         }
     });
 
     peer_reconnect_loop(
         root_dir,
-        namespace,
-        zone.clone(),
         transport_cfg,
         heartbeat_interval,
         heartbeat_timeout,
@@ -118,14 +105,12 @@ pub(crate) async fn run_peer(
     sig_task.abort();
     mapping_manager.shutdown_all().await;
     proxy_manager.shutdown_all().await;
-    info!("[Peer][zone:{zone}] Cleaned up listeners and exited.");
+    info!("[Peer] Cleaned up listeners and exited.");
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn peer_reconnect_loop(
     root_dir: PathBuf,
-    namespace: String,
-    zone: String,
     transport_cfg: DiskTransportConfig,
     heartbeat_interval: Duration,
     heartbeat_timeout: Duration,
@@ -134,11 +119,9 @@ pub(crate) async fn peer_reconnect_loop(
     proxy_manager: &mut ProxyGatewayManager,
     mut stop_rx: watch::Receiver<bool>,
 ) {
-    let zone_dir = disk_io::zone_dir(&root_dir, &namespace, &zone);
-    let hb_interval = effective_heartbeat_interval(heartbeat_interval, heartbeat_timeout);
-    let watchdog_interval = PEER_WATCHDOG_MAX_INTERVAL.min(hb_interval);
+    let watchdog_interval = PEER_WATCHDOG_MAX_INTERVAL.min(heartbeat_interval);
     let attach_poll = transport_cfg
-        .idle_poll_interval
+        .idle_poll_interval()
         .clamp(PEER_ATTACH_POLL_MIN, PEER_ATTACH_POLL_MAX);
 
     let mut last_failed: Option<(u64, u64)> = None;
@@ -156,8 +139,8 @@ pub(crate) async fn peer_reconnect_loop(
         let mut last_warn: Option<Instant> = None;
 
         info!(
-            "[Peer][zone:{zone}] Waiting for live Host session in {} ...",
-            zone_dir.display()
+            "[Peer] Waiting for live Host session in {} ...",
+            root_dir.display()
         );
 
         // Phase A: Observe Host heartbeat progression (clock-skew-immune) and attach via
@@ -167,10 +150,10 @@ pub(crate) async fn peer_reconnect_loop(
                 return;
             }
 
-            let zd = zone_dir.clone();
+            let rd = root_dir.clone();
             let poll_handle = tokio::task::spawn_blocking(move || {
-                let meta = DiskSession::read_session_meta(&zd);
-                let hb = DiskSession::read_host_heartbeat_at(&zd);
+                let meta = DiskSession::read_session_meta(&rd);
+                let hb = DiskSession::read_host_heartbeat_at(&rd);
                 (meta, hb)
             });
 
@@ -180,7 +163,7 @@ pub(crate) async fn peer_reconnect_loop(
                 res = poll_handle => match res {
                     Ok(pair) => pair,
                     Err(e) => {
-                        error!("[Peer][zone:{zone}] Host heartbeat observe task panicked: {e}");
+                        error!("[Peer] Host heartbeat observe task panicked: {e}");
                         return;
                     }
                 }
@@ -212,8 +195,8 @@ pub(crate) async fn peer_reconnect_loop(
                 (Err(err), _) | (_, Err(err)) => {
                     if last_warn.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
                         warn!(
-                            "[Peer][zone:{zone}] Error reading Host metadata in {}: {err}",
-                            zone_dir.display()
+                            "[Peer] Error reading Host metadata in {}: {err}",
+                            root_dir.display()
                         );
                         last_warn = Some(now);
                     }
@@ -222,14 +205,10 @@ pub(crate) async fn peer_reconnect_loop(
 
             if let Some(stale_gen) = attach_stale_gen {
                 let root_bg = root_dir.clone();
-                let ns_bg = namespace.clone();
-                let z_bg = zone.clone();
                 let tracker_bg = host_tracker;
                 let attach_handle = tokio::task::spawn_blocking(move || {
                     let res = DiskSession::attach_managed(
                         &root_bg,
-                        &ns_bg,
-                        &z_bg,
                         stale_gen,
                         peer_epoch,
                         &tracker_bg,
@@ -244,7 +223,7 @@ pub(crate) async fn peer_reconnect_loop(
                     res = attach_handle => match res {
                         Ok(pair) => pair,
                         Err(e) => {
-                            error!("[Peer][zone:{zone}] attach_managed task panicked: {e}");
+                            error!("[Peer] attach_managed task panicked: {e}");
                             return;
                         }
                     }
@@ -260,9 +239,7 @@ pub(crate) async fn peer_reconnect_loop(
                         if !fast_retry
                             && last_warn.is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
                         {
-                            warn!(
-                                "[Peer][zone:{zone}] attach_managed retrying ({retry_count}): {err}"
-                            );
+                            warn!("[Peer] attach_managed retrying ({retry_count}): {err}");
                             last_warn = Some(Instant::now());
                         }
                         let wait = if fast_retry {
@@ -290,7 +267,7 @@ pub(crate) async fn peer_reconnect_loop(
         let active_gen = session.session_gen;
         let active_host_epoch = session.host_epoch();
         info!(
-            "[Peer][zone:{zone}] Attached to Host disk session (gen={active_gen}, host_epoch={active_host_epoch}, epoch={peer_epoch}, slots={}, elapsed {}, polls={retry_count})",
+            "[Peer] Attached to Host disk session (gen={active_gen}, host_epoch={active_host_epoch}, epoch={peer_epoch}, slots={}, elapsed {}, polls={retry_count})",
             session.slots(),
             format_duration(reconnect_start.elapsed())
         );
@@ -318,14 +295,14 @@ pub(crate) async fn peer_reconnect_loop(
                     break;
                 }
                 _ = &mut unhandled_fut => {
-                    warn!("[Peer][zone:{zone}] Tunnel engine exited (gen={active_gen})");
+                    warn!("[Peer] Tunnel engine exited (gen={active_gen})");
                     break;
                 }
                 Some(payload) = config_rx.recv() => {
-                    apply_peer_runtime_config(&zone, &payload, mapping_manager, proxy_manager).await;
+                    apply_peer_runtime_config(&payload, mapping_manager, proxy_manager).await;
                 }
                 _ = watchdog_tick.tick() => {
-                    let need_peer_hb = last_peer_hb.elapsed() >= hb_interval;
+                    let need_peer_hb = last_peer_hb.elapsed() >= heartbeat_interval;
                     let session_bg = Arc::clone(engine.session());
                     let tick_handle = tokio::task::spawn_blocking(move || {
                         let valid = session_bg.check_session_validity();
@@ -350,16 +327,14 @@ pub(crate) async fn peer_reconnect_loop(
                         res = tick_handle => match res {
                             Ok(triple) => triple,
                             Err(e) => {
-                                error!("[Peer][zone:{zone}] Watchdog blocking task panicked: {e}");
+                                error!("[Peer] Watchdog blocking task panicked: {e}");
                                 break;
                             }
                         }
                     };
 
                     if !valid {
-                        warn!(
-                            "[Peer][zone:{zone}] Session gen={active_gen} invalidated or reset by Host"
-                        );
+                        warn!("[Peer] Session gen={active_gen} invalidated or reset by Host");
                         break;
                     }
 
@@ -368,13 +343,11 @@ pub(crate) async fn peer_reconnect_loop(
                         if let Some(Err(err)) = touch_res {
                             if err.kind() == io::ErrorKind::BrokenPipe {
                                 warn!(
-                                    "[Peer][zone:{zone}] Peer heartbeat superseded or session closed (gen={active_gen})"
+                                    "[Peer] Peer heartbeat superseded or session closed (gen={active_gen})"
                                 );
                                 break;
                             }
-                            warn!(
-                                "[Peer][zone:{zone}] Transient peer heartbeat write error: {err}"
-                            );
+                            warn!("[Peer] Transient peer heartbeat write error: {err}");
                         }
                     }
 
@@ -385,22 +358,20 @@ pub(crate) async fn peer_reconnect_loop(
                         }
                         Ok(Some(host_hb)) => {
                             warn!(
-                                "[Peer][zone:{zone}] Host heartbeat gen changed ({} -> {}); reconnecting",
+                                "[Peer] Host heartbeat gen changed ({} -> {}); reconnecting",
                                 active_gen, host_hb.session_gen
                             );
                             break;
                         }
                         Ok(None) => {}
                         Err(err) => {
-                            warn!(
-                                "[Peer][zone:{zone}] Transient host heartbeat read error: {err}"
-                            );
+                            warn!("[Peer] Transient host heartbeat read error: {err}");
                         }
                     }
 
                     if !host_tracker.is_alive(now) {
                         warn!(
-                            "[Peer][zone:{zone}] Host heartbeat timed out (>{:?}, last_seq={:?}); reconnecting",
+                            "[Peer] Host heartbeat timed out (>{:?}, last_seq={:?}); reconnecting",
                             heartbeat_timeout,
                             host_tracker.last_seq()
                         );
@@ -429,7 +400,7 @@ pub(crate) async fn peer_reconnect_loop(
         drop(unhandled_fut);
         drop(engine);
 
-        warn!("[Peer][zone:{zone}] Disconnected from gen={active_gen}; preparing to reconnect...");
+        warn!("[Peer] Disconnected from gen={active_gen}; preparing to reconnect...");
 
         tokio::select! {
             biased;

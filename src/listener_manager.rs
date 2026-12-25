@@ -62,7 +62,6 @@ struct ActiveListener<C> {
 /// 通用热重载监听器管理器：统一处理增/删/原地热更新、端口冲突退避重试与优雅停机释放。
 pub struct ListenerManager<K: ManagedListener> {
     role: Role,
-    zone: String,
     engine_rx: EngineRx,
     next_conn_id: Arc<AtomicU32>,
     active: HashMap<String, ActiveListener<K::Config>>,
@@ -71,15 +70,9 @@ pub struct ListenerManager<K: ManagedListener> {
 
 impl<K: ManagedListener> ListenerManager<K> {
     /// 创建一个不含任何初始监听器的管理器。
-    pub fn empty(
-        role: Role,
-        zone: String,
-        engine_rx: EngineRx,
-        next_conn_id: Arc<AtomicU32>,
-    ) -> Self {
+    pub fn empty(role: Role, engine_rx: EngineRx, next_conn_id: Arc<AtomicU32>) -> Self {
         Self {
             role,
-            zone,
             engine_rx,
             next_conn_id,
             active: HashMap::new(),
@@ -90,12 +83,11 @@ impl<K: ManagedListener> ListenerManager<K> {
     /// 用已提前绑定好的监听器集合初始化管理器。
     pub fn from_initial(
         role: Role,
-        zone: String,
         initial_listeners: Vec<(String, TcpListener, K::Config)>,
         engine_rx: EngineRx,
         next_conn_id: Arc<AtomicU32>,
     ) -> Self {
-        let mut manager = Self::empty(role, zone, engine_rx, next_conn_id);
+        let mut manager = Self::empty(role, engine_rx, next_conn_id);
         for (key, listener, cfg) in initial_listeners {
             manager.spawn_listener(key, listener, cfg);
         }
@@ -128,9 +120,8 @@ impl<K: ManagedListener> ListenerManager<K> {
         match K::bind(&key, &cfg).await {
             Ok(listener) => {
                 info!(
-                    "[{}][zone:{}] 热重载{}{}: {}",
+                    "[{}] 热重载{}{}: {}",
                     self.role,
-                    self.zone,
                     if prev_msg.is_some() {
                         "重试绑定"
                     } else {
@@ -147,9 +138,8 @@ impl<K: ManagedListener> ListenerManager<K> {
                 if is_retryable_bind_error(&e) {
                     if prev_msg != Some(msg.as_str()) {
                         error!(
-                            "[{}][zone:{}] 无法绑定{} {}: {}（端口释放后将自动重试）",
+                            "[{}] 无法绑定{} {}: {}（端口释放后将自动重试）",
                             self.role,
-                            self.zone,
                             K::LABEL,
                             key,
                             msg
@@ -158,9 +148,8 @@ impl<K: ManagedListener> ListenerManager<K> {
                     self.pending_binds.insert(key, (cfg, msg));
                 } else {
                     error!(
-                        "[{}][zone:{}] 无法绑定{} {}: {}（请修正配置后保存）",
+                        "[{}] 无法绑定{} {}: {}（请修正配置后保存）",
                         self.role,
-                        self.zone,
                         K::LABEL,
                         key,
                         msg
@@ -180,9 +169,8 @@ impl<K: ManagedListener> ListenerManager<K> {
                 && *active.cfg_tx.borrow() != *new_cfg
             {
                 info!(
-                    "[{}][zone:{}] 热重载更新{}: {}",
+                    "[{}] 热重载更新{}: {}",
                     self.role,
-                    self.zone,
                     K::LABEL,
                     K::describe(key, new_cfg)
                 );
@@ -201,13 +189,7 @@ impl<K: ManagedListener> ListenerManager<K> {
             if let Some(ActiveListener { cfg_tx, handle }) = self.active.remove(&key) {
                 drop(cfg_tx);
                 let _ = handle.await;
-                info!(
-                    "[{}][zone:{}] 热重载移除{}: {}",
-                    self.role,
-                    self.zone,
-                    K::LABEL,
-                    key
-                );
+                info!("[{}] 热重载移除{}: {}", self.role, K::LABEL, key);
                 summary.removed += 1;
             }
         }
@@ -358,7 +340,6 @@ mod tests {
         let (_tx, eng_rx) = watch::channel(None);
         let mut mgr = ProxyGatewayManager::empty(
             Role::Host,
-            "work".to_string(),
             eng_rx,
             Arc::new(AtomicU32::new(HOST_CONN_ID_BASE)),
         );
@@ -397,7 +378,6 @@ mod tests {
         let (_tx, eng_rx) = watch::channel(None);
         let mut mgr = MappingManager::empty(
             Role::Host,
-            "work".to_string(),
             eng_rx,
             Arc::new(AtomicU32::new(HOST_CONN_ID_BASE)),
         );
@@ -454,7 +434,6 @@ mod tests {
 
         let mut mgr = MappingManager::from_initial(
             Role::Peer,
-            "dev".to_string(),
             vec![(
                 init_key.clone(),
                 initial_listener,

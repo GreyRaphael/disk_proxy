@@ -1071,7 +1071,7 @@ impl TunnelAsyncEngine {
                 {
                     transport_cfg.poll_interval
                 } else {
-                    transport_cfg.idle_poll_interval
+                    transport_cfg.idle_poll_interval()
                 };
                 tokio::select! {
                     biased;
@@ -1209,13 +1209,12 @@ mod tests {
     }
 
     fn fast_test_cfg() -> DiskTransportConfig {
-        DiskTransportConfig {
-            batch_window: Duration::from_millis(2),
-            max_batch_bytes: 256 * 1024,
-            poll_interval: Duration::from_millis(5),
-            idle_poll_interval: Duration::from_millis(10),
-            corrupt_grace: Duration::from_millis(80),
-        }
+        DiskTransportConfig::new(
+            Duration::from_millis(2),
+            256 * 1024,
+            Duration::from_millis(5),
+        )
+        .with_corrupt_grace(Duration::from_millis(80))
     }
 
     async fn with_test_timeout(test: impl Future<Output = ()>) {
@@ -1252,16 +1251,9 @@ mod tests {
 
     fn engine_pair_with_slots(tag: &str, cfg: DiskTransportConfig, slots: usize) -> EnginePair {
         let root = TempRoot::new(tag);
-        let host_session = DiskSession::new_host_with_slots(
-            root.path(),
-            "default",
-            "default",
-            Duration::ZERO,
-            slots,
-        )
-        .expect("Host session init failed");
-        let peer_session =
-            DiskSession::attach(root.path(), "default", "default", 0).expect("Peer attach failed");
+        let host_session = DiskSession::new_host_with_slots(root.path(), Duration::ZERO, slots)
+            .expect("Host session init failed");
+        let peer_session = DiskSession::attach(root.path(), 0).expect("Peer attach failed");
         assert_eq!(peer_session.slots(), slots);
         let (host, host_unhandled) = TunnelAsyncEngine::new(host_session, cfg.clone());
         let (peer, peer_unhandled) = TunnelAsyncEngine::new(peer_session, cfg);
@@ -1351,9 +1343,8 @@ mod tests {
     async fn test_config_sync_channel() {
         with_test_timeout(async {
             let root = TempRoot::new("config_sync");
-            let host_session =
-                DiskSession::new_host(root.path(), "default", "default", Duration::ZERO).unwrap();
-            let peer_session = DiskSession::attach(root.path(), "default", "default", 0).unwrap();
+            let host_session = DiskSession::new_host(root.path(), Duration::ZERO).unwrap();
+            let peer_session = DiskSession::attach(root.path(), 0).unwrap();
 
             let cfg = fast_test_cfg();
             let (host, _host_unhandled) = TunnelAsyncEngine::new(host_session, cfg.clone());
@@ -1417,14 +1408,8 @@ mod tests {
     async fn test_single_batch_connect_and_data_ordering() {
         with_test_timeout(async {
             let root = TempRoot::new("single_batch_order");
-            let host_session = DiskSession::new_host_with_slots(
-                root.path(),
-                "default",
-                "default",
-                Duration::ZERO,
-                4,
-            )
-            .unwrap();
+            let host_session =
+                DiskSession::new_host_with_slots(root.path(), Duration::ZERO, 4).unwrap();
             let h2p = host_session.outbound_dir();
 
             // Write a single batch where DATA even appears before CONNECT on disk:
@@ -1443,7 +1428,7 @@ mod tests {
             .unwrap();
             disk_io::write_in_place_writethrough(&disk_io::slot_path(&h2p, 0), &batch_raw).unwrap();
 
-            let peer_session = DiskSession::attach(root.path(), "default", "default", 0).unwrap();
+            let peer_session = DiskSession::attach(root.path(), 0).unwrap();
             let (peer, mut unhandled) = TunnelAsyncEngine::new(peer_session, fast_test_cfg());
 
             let incoming = unhandled.recv().await.expect("CONNECT classified first");
@@ -1532,21 +1517,11 @@ mod tests {
     async fn test_sliding_window_backpressure_retains_pending_batch_zero_loss() {
         with_test_timeout(async {
             let root = TempRoot::new("window_bp_zero_loss");
-            let cfg = DiskTransportConfig {
-                batch_window: Duration::from_millis(1),
-                max_batch_bytes: 64,
-                poll_interval: Duration::from_millis(5),
-                idle_poll_interval: Duration::from_millis(10),
-                corrupt_grace: Duration::from_secs(1),
-            };
-            let host_session = DiskSession::new_host_with_slots(
-                root.path(),
-                "default",
-                "default",
-                Duration::ZERO,
-                4,
-            )
-            .unwrap();
+            let cfg =
+                DiskTransportConfig::new(Duration::from_millis(1), 64, Duration::from_millis(5))
+                    .with_corrupt_grace(Duration::from_secs(1));
+            let host_session =
+                DiskSession::new_host_with_slots(root.path(), Duration::ZERO, 4).unwrap();
             let outbound_dir = host_session.outbound_dir();
 
             // Start ONLY host engine (no peer reader yet): 4-slot ring fills and writer hits
@@ -1591,7 +1566,7 @@ mod tests {
             );
 
             // Now attach peer reader: CONNECT + ALL 10 DATA frames + FIN must arrive with ZERO loss!
-            let peer_session = DiskSession::attach(root.path(), "default", "default", 0).unwrap();
+            let peer_session = DiskSession::attach(root.path(), 0).unwrap();
             let (peer, mut unhandled) = TunnelAsyncEngine::new(peer_session, cfg);
             assert_eq!(unhandled.recv().await.unwrap().conn_id, 7);
             let mut rx7 = peer.accept_conn(7).unwrap();
@@ -1608,13 +1583,12 @@ mod tests {
     #[tokio::test]
     async fn test_ring_wraparound_more_than_slots_batches() {
         with_test_timeout(async {
-            let cfg = DiskTransportConfig {
-                batch_window: Duration::from_millis(1),
-                max_batch_bytes: 32 * 1024,
-                poll_interval: Duration::from_millis(5),
-                idle_poll_interval: Duration::from_millis(10),
-                corrupt_grace: Duration::from_secs(1),
-            };
+            let cfg = DiskTransportConfig::new(
+                Duration::from_millis(1),
+                32 * 1024,
+                Duration::from_millis(5),
+            )
+            .with_corrupt_grace(Duration::from_secs(1));
             // 4-slot ring: 1 MiB across 32 KiB chunks wraps the 4-slot ring >8 full revolutions!
             let (_root, host, _host_unhandled, peer, mut peer_unhandled) =
                 engine_pair_with_slots("ring_wrap_4", cfg, 4);
@@ -1692,14 +1666,8 @@ mod tests {
     async fn test_torn_read_recovery_without_dropping_batch() {
         with_test_timeout(async {
             let root = TempRoot::new("torn_read_recover");
-            let host_session = DiskSession::new_host_with_slots(
-                root.path(),
-                "default",
-                "default",
-                Duration::ZERO,
-                4,
-            )
-            .unwrap();
+            let host_session =
+                DiskSession::new_host_with_slots(root.path(), Duration::ZERO, 4).unwrap();
             let h2p = host_session.outbound_dir();
 
             let conn_id = 555u32;
@@ -1718,14 +1686,13 @@ mod tests {
             disk_io::write_in_place_writethrough(&disk_io::slot_path(&h2p, 0), &torn_batch)
                 .unwrap();
 
-            let cfg = DiskTransportConfig {
-                corrupt_grace: Duration::from_secs(1),
-                batch_window: Duration::from_millis(2),
-                poll_interval: Duration::from_millis(5),
-                idle_poll_interval: Duration::from_millis(50),
-                ..DiskTransportConfig::default()
-            };
-            let peer_session = DiskSession::attach(root.path(), "default", "default", 0).unwrap();
+            let cfg = DiskTransportConfig::new(
+                Duration::from_millis(2),
+                512 * 1024,
+                Duration::from_millis(5),
+            )
+            .with_corrupt_grace(Duration::from_secs(1));
+            let peer_session = DiskSession::attach(root.path(), 0).unwrap();
             let (peer, mut peer_unhandled) = TunnelAsyncEngine::new(peer_session, cfg);
 
             // While torn within corrupt_grace, slot 0 stays unread & unacked.
@@ -1762,8 +1729,7 @@ mod tests {
             tokio::pin!(host_conn_cancel);
             assert_pending(host_conn_cancel.as_mut()).await;
 
-            let new_host_session =
-                DiskSession::new_host(root.path(), "default", "default", Duration::ZERO).unwrap();
+            let new_host_session = DiskSession::new_host(root.path(), Duration::ZERO).unwrap();
             assert_eq!(new_host_session.session_gen, 2);
 
             old_host.cancelled().await;
@@ -1775,8 +1741,7 @@ mod tests {
             assert!(old_peer_unhandled.recv().await.is_none());
 
             // Part B: Persistent corrupt inbound slot on Peer marks PEER_STOPPING and cancels Peer engine.
-            let new_peer_session =
-                DiskSession::attach(root.path(), "default", "default", 0).unwrap();
+            let new_peer_session = DiskSession::attach(root.path(), 0).unwrap();
             let peer_inbound_dir = new_peer_session.inbound_dir();
             let (peer_engine, mut peer_unhandled) =
                 TunnelAsyncEngine::new(new_peer_session, fast_test_cfg());
@@ -1796,8 +1761,7 @@ mod tests {
             assert_eq!(peer_hb.status, crate::disk_session::PEER_STOPPING);
 
             // Part C: Persistent corrupt inbound slot on Host marks session.bin STATUS_RESETTING and cancels Host.
-            let host_session_gen3 =
-                DiskSession::new_host(root.path(), "default", "default", Duration::ZERO).unwrap();
+            let host_session_gen3 = DiskSession::new_host(root.path(), Duration::ZERO).unwrap();
             assert_eq!(host_session_gen3.session_gen, 3);
             let host_inbound_gen3 = host_session_gen3.inbound_dir();
             let (host_engine, mut host_unhandled) =
@@ -1824,8 +1788,7 @@ mod tests {
     async fn test_drop_engine_and_shutdown_rejects_late_ops() {
         with_test_timeout(async {
             let root = TempRoot::new("drop_shutdown");
-            let session =
-                DiskSession::new_host(root.path(), "default", "default", Duration::ZERO).unwrap();
+            let session = DiskSession::new_host(root.path(), Duration::ZERO).unwrap();
             let (engine, mut unhandled) = TunnelAsyncEngine::new(session, fast_test_cfg());
             let weak_session = Arc::downgrade(engine.session());
             let tx_ctrl = engine.tx_ctrl.clone();

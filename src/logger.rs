@@ -51,22 +51,14 @@ fn custom_log_format(
     )
 }
 
-/// 生成 Host 进程的隔离日志基础名：默认命名空间为 `disk_proxy_host`，其余为 `disk_proxy_host_<ns>`。
-pub fn host_log_basename(namespace: &str) -> String {
-    if namespace == crate::protocol::DEFAULT_NAMESPACE {
-        "disk_proxy_host".to_string()
-    } else {
-        format!("disk_proxy_host_{namespace}")
-    }
+/// Host 进程日志基础名。
+pub fn host_log_basename() -> &'static str {
+    "disk_proxy_host"
 }
 
-/// 生成 Peer 进程的隔离日志基础名：多区共用同一可执行文件目录时互不争抢日志文件句柄。
-pub fn peer_log_basename(namespace: &str, zone: &str) -> String {
-    if namespace == crate::protocol::DEFAULT_NAMESPACE {
-        format!("disk_proxy_peer_{zone}")
-    } else {
-        format!("disk_proxy_peer_{namespace}_{zone}")
-    }
+/// Peer 进程日志基础名。
+pub fn peer_log_basename() -> &'static str {
+    "disk_proxy_peer"
 }
 
 /// 初始化全局日志：
@@ -135,19 +127,8 @@ mod tests {
 
     #[test]
     fn test_role_log_basenames() {
-        assert_eq!(
-            host_log_basename(crate::protocol::DEFAULT_NAMESPACE),
-            "disk_proxy_host"
-        );
-        assert_eq!(host_log_basename("cluster2"), "disk_proxy_host_cluster2");
-        assert_eq!(
-            peer_log_basename(crate::protocol::DEFAULT_NAMESPACE, "work"),
-            "disk_proxy_peer_work"
-        );
-        assert_eq!(
-            peer_log_basename("cluster2", "dev"),
-            "disk_proxy_peer_cluster2_dev"
-        );
+        assert_eq!(host_log_basename(), "disk_proxy_host");
+        assert_eq!(peer_log_basename(), "disk_proxy_peer");
     }
 
     #[test]

@@ -1,17 +1,19 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::disk_session::{
-    DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_HEARTBEAT_TIMEOUT, DEFAULT_TAKEOVER_QUIESCE,
-};
+use crate::disk_session::{DEFAULT_HEARTBEAT_TIMEOUT, DEFAULT_TAKEOVER_QUIESCE};
 use crate::disk_transport::DiskTransportConfig;
-use crate::protocol::{DEFAULT_NAMESPACE, Role, normalize_namespace, normalize_zone_name};
+use crate::protocol::Role;
 use crate::proxy::{MappingSpec, ProxyGatewayConfig};
 use crate::util;
+
+const MIN_HEARTBEAT_TIMEOUT_MS: u64 = 600;
+const MIN_DERIVED_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(200);
+const MAX_DERIVED_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(1_000);
 
 /// Direction of a static TCP port mapping between Host and Peer.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -24,7 +26,7 @@ pub enum MappingDirection {
     PeerToHost,
 }
 
-/// Static TCP port mapping entry configured under `[[zones.<name>.mappings]]`.
+/// Static TCP port mapping entry configured under `[[mappings]]`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct MappingEntry {
@@ -112,18 +114,14 @@ impl PeerRuntimeConfig {
     }
 }
 
-/// Disk/SMB Fixed-Slot transport and heartbeat tuning parameters configured under `[transport]`.
+/// SMB-tuned transport and heartbeat knobs configured under `[transport]`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct TransportTuningConfig {
     pub batch_window_ms: u64,
     pub max_batch_bytes: usize,
     pub poll_interval_ms: u64,
-    pub idle_poll_interval_ms: u64,
-    pub corrupt_grace_ms: u64,
-    pub heartbeat_interval_ms: u64,
     pub heartbeat_timeout_ms: u64,
-    pub takeover_quiesce_ms: u64,
 }
 
 impl Default for TransportTuningConfig {
@@ -133,11 +131,7 @@ impl Default for TransportTuningConfig {
             batch_window_ms: base.batch_window.as_millis() as u64,
             max_batch_bytes: base.max_batch_bytes,
             poll_interval_ms: base.poll_interval.as_millis() as u64,
-            idle_poll_interval_ms: base.idle_poll_interval.as_millis() as u64,
-            corrupt_grace_ms: base.corrupt_grace.as_millis() as u64,
-            heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL.as_millis() as u64,
             heartbeat_timeout_ms: DEFAULT_HEARTBEAT_TIMEOUT.as_millis() as u64,
-            takeover_quiesce_ms: DEFAULT_TAKEOVER_QUIESCE.as_millis() as u64,
         }
     }
 }
@@ -145,70 +139,56 @@ impl Default for TransportTuningConfig {
 impl TransportTuningConfig {
     /// Convert into runtime [`DiskTransportConfig`].
     pub fn to_transport_config(&self) -> DiskTransportConfig {
-        DiskTransportConfig {
-            batch_window: Duration::from_millis(self.batch_window_ms),
-            max_batch_bytes: self.max_batch_bytes,
-            poll_interval: Duration::from_millis(self.poll_interval_ms),
-            idle_poll_interval: Duration::from_millis(self.idle_poll_interval_ms),
-            corrupt_grace: Duration::from_millis(self.corrupt_grace_ms),
-        }
+        let mut cfg = DiskTransportConfig::default();
+        cfg.batch_window = Duration::from_millis(self.batch_window_ms);
+        cfg.max_batch_bytes = self.max_batch_bytes;
+        cfg.poll_interval = Duration::from_millis(self.poll_interval_ms);
+        cfg
     }
 
-    pub fn corrupt_grace(&self) -> Duration {
-        Duration::from_millis(self.corrupt_grace_ms)
-    }
-
-    pub fn heartbeat_interval(&self) -> Duration {
-        Duration::from_millis(self.heartbeat_interval_ms)
-    }
-
+    /// Configured heartbeat timeout duration.
     pub fn heartbeat_timeout(&self) -> Duration {
         Duration::from_millis(self.heartbeat_timeout_ms)
     }
 
-    pub fn takeover_quiesce(&self) -> Duration {
-        Duration::from_millis(self.takeover_quiesce_ms)
+    /// Derived heartbeat publish interval (`(timeout / 4).clamp(200ms, 1000ms)`).
+    pub fn heartbeat_interval(&self) -> Duration {
+        (self.heartbeat_timeout() / 4).clamp(
+            MIN_DERIVED_HEARTBEAT_INTERVAL,
+            MAX_DERIVED_HEARTBEAT_INTERVAL,
+        )
     }
 
-    /// Validate transport and heartbeat invariants.
+    /// Fixed Host takeover quiesce duration.
+    pub fn takeover_quiesce(&self) -> Duration {
+        DEFAULT_TAKEOVER_QUIESCE
+    }
+
+    /// Validate all 4 transport and heartbeat knobs.
     pub fn validate(&self) -> Result<(), String> {
-        if self.corrupt_grace_ms == 0 {
-            return Err("transport.corrupt_grace_ms must be > 0".to_string());
-        }
         self.to_transport_config().validate()?;
-        if self.heartbeat_interval_ms < 50 {
+        if self.heartbeat_timeout_ms < MIN_HEARTBEAT_TIMEOUT_MS {
             return Err(format!(
-                "transport.heartbeat_interval_ms ({}) must be >= 50",
-                self.heartbeat_interval_ms
-            ));
-        }
-        if self.heartbeat_timeout_ms < self.heartbeat_interval_ms.saturating_mul(2) {
-            return Err(format!(
-                "transport.heartbeat_timeout_ms ({}) must be >= 2 * heartbeat_interval_ms ({})",
-                self.heartbeat_timeout_ms, self.heartbeat_interval_ms
-            ));
-        }
-        if self.takeover_quiesce_ms > 30_000 {
-            return Err(format!(
-                "transport.takeover_quiesce_ms ({}) exceeds maximum 30000ms",
-                self.takeover_quiesce_ms
+                "transport.heartbeat_timeout_ms ({}) must be >= {MIN_HEARTBEAT_TIMEOUT_MS}",
+                self.heartbeat_timeout_ms
             ));
         }
         Ok(())
     }
 }
 
-/// Validated configuration for a single zone.
+/// Validated flat Host configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ZoneConfig {
-    pub name: String,
+pub struct HostConfig {
+    pub root_dir: PathBuf,
     pub host_proxies: Vec<ProxyGatewayConfig>,
     pub peer_proxies: Vec<String>,
     pub mappings: Vec<MappingEntry>,
+    pub transport: TransportTuningConfig,
 }
 
-impl ZoneConfig {
-    /// Build the [`PeerRuntimeConfig`] pushed to this zone's Peer over `MsgType::ConfigSync`.
+impl HostConfig {
+    /// Build the [`PeerRuntimeConfig`] pushed to Peer over `MsgType::ConfigSync`.
     pub fn to_peer_runtime_config(&self) -> PeerRuntimeConfig {
         let reverse_mappings = self
             .mappings
@@ -221,50 +201,25 @@ impl ZoneConfig {
             reverse_mappings,
         }
     }
-}
 
-/// Validated multi-zone Host configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostConfig {
-    pub root_dir: PathBuf,
-    pub namespace: String,
-    pub transport: TransportTuningConfig,
-    pub zones: BTreeMap<String, ZoneConfig>,
-}
-
-impl HostConfig {
-    /// Return true if startup-only global fields (`root_dir` or `namespace`) changed and require
-    /// a Host restart to take effect.
+    /// Return true if startup-only static fields (`root_dir`) changed and require a Host restart.
     pub fn static_fields_differ(&self, other: &Self) -> bool {
-        self.root_dir != other.root_dir || self.namespace != other.namespace
+        self.root_dir != other.root_dir
     }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawZoneConfig {
-    #[serde(default)]
-    host_proxies: Vec<String>,
-    #[serde(default)]
-    peer_proxies: Vec<String>,
-    #[serde(default)]
-    mappings: Vec<MappingEntry>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawHostConfig {
     root_dir: String,
-    #[serde(default = "default_namespace")]
-    namespace: String,
+    #[serde(default)]
+    host_proxies: Vec<String>,
+    #[serde(default)]
+    peer_proxies: Vec<String>,
+    #[serde(default)]
+    mappings: Vec<MappingEntry>,
     #[serde(default)]
     transport: TransportTuningConfig,
-    #[serde(default)]
-    zones: BTreeMap<String, RawZoneConfig>,
-}
-
-fn default_namespace() -> String {
-    DEFAULT_NAMESPACE.to_string()
 }
 
 fn parse_proxy_urls(label: &str, urls: &[String]) -> Result<Vec<ProxyGatewayConfig>, String> {
@@ -285,117 +240,65 @@ impl TryFrom<RawHostConfig> for HostConfig {
             return Err("root_dir must not be empty".to_string());
         }
         let root_dir = PathBuf::from(trimmed_root);
-        let namespace = normalize_namespace(&raw.namespace)?;
         raw.transport.validate()?;
 
-        if raw.zones.is_empty() {
-            return Err(
-                "at least one zone must be defined (e.g. `[zones.default]` or `[zones.work]`)"
-                    .to_string(),
-            );
+        let host_proxies = parse_proxy_urls("host_proxies", &raw.host_proxies)?;
+        let parsed_peer_proxies = parse_proxy_urls("peer_proxies", &raw.peer_proxies)?;
+
+        let mut seen_host_listeners: HashSet<String> = HashSet::new();
+        for proxy_cfg in &host_proxies {
+            let key = proxy_cfg.bind_addr.to_ascii_lowercase();
+            if !seen_host_listeners.insert(key.clone()) {
+                return Err(format!("duplicate Host listen address ({key})"));
+            }
         }
 
-        let mut zones = BTreeMap::new();
-        // Cross-zone Host listen collision map: normalized listen_key -> first declaring zone name.
-        let mut seen_host_listeners: HashMap<String, String> = HashMap::new();
-
-        for (raw_zone_name, raw_zone) in raw.zones {
-            let zone_name = normalize_zone_name(&raw_zone_name)?;
-            if zones.contains_key(&zone_name) {
-                return Err(format!(
-                    "duplicate zone name (case-insensitive conflict): '{raw_zone_name}' -> '{zone_name}'"
-                ));
+        let mut seen_peer_listeners: HashSet<String> = HashSet::new();
+        for proxy_cfg in &parsed_peer_proxies {
+            let key = proxy_cfg.bind_addr.to_ascii_lowercase();
+            if !seen_peer_listeners.insert(key.clone()) {
+                return Err(format!("duplicate Peer listen address ({key})"));
             }
+        }
 
-            let host_proxies = parse_proxy_urls(
-                &format!("zones.{zone_name}.host_proxies"),
-                &raw_zone.host_proxies,
-            )?;
-            let parsed_peer_proxies = parse_proxy_urls(
-                &format!("zones.{zone_name}.peer_proxies"),
-                &raw_zone.peer_proxies,
-            )?;
-
-            for proxy_cfg in &host_proxies {
-                let key = proxy_cfg.bind_addr.to_ascii_lowercase();
-                if let Some(prev_zone) = seen_host_listeners.insert(key.clone(), zone_name.clone())
-                {
-                    return Err(format!(
-                        "Host listen address conflict ({key}): zone '{prev_zone}' and zone '{zone_name}'"
-                    ));
-                }
+        for (index, mapping) in raw.mappings.iter().enumerate() {
+            for (field, value) in [
+                ("host_addr", &mapping.host_addr),
+                ("peer_addr", &mapping.peer_addr),
+            ] {
+                let normalized = util::normalize_addr(value);
+                util::validate_host_port(normalized).map_err(|source| {
+                    format!("mappings[{index}].{field} invalid ({value}): {source}")
+                })?;
             }
-
-            // Per-zone Peer listen collision set (different zones run on separate Peer hosts and
-            // may legitimately bind identical local Peer ports).
-            let mut seen_peer_listeners: HashSet<String> = HashSet::new();
-            for proxy_cfg in &parsed_peer_proxies {
-                let key = proxy_cfg.bind_addr.to_ascii_lowercase();
-                if !seen_peer_listeners.insert(key.clone()) {
-                    return Err(format!(
-                        "zones.{zone_name} duplicate Peer listen address ({key})"
-                    ));
-                }
-            }
-
-            for (index, mapping) in raw_zone.mappings.iter().enumerate() {
-                for (field, value) in [
-                    ("host_addr", &mapping.host_addr),
-                    ("peer_addr", &mapping.peer_addr),
-                ] {
-                    let normalized = util::normalize_addr(value);
-                    util::validate_host_port(normalized).map_err(|source| {
-                        format!(
-                            "zones.{zone_name}.mappings[{index}].{field} invalid ({value}): {source}"
-                        )
-                    })?;
-                }
-                let listen_key = mapping.listen_key();
-                match mapping.direction {
-                    MappingDirection::HostToPeer => {
-                        if let Some(prev_zone) =
-                            seen_host_listeners.insert(listen_key.clone(), zone_name.clone())
-                        {
-                            return Err(format!(
-                                "Host listen address conflict ({listen_key}): zone '{prev_zone}' and zone '{zone_name}'"
-                            ));
-                        }
+            let listen_key = mapping.listen_key();
+            match mapping.direction {
+                MappingDirection::HostToPeer => {
+                    if !seen_host_listeners.insert(listen_key.clone()) {
+                        return Err(format!("duplicate Host listen address ({listen_key})"));
                     }
-                    MappingDirection::PeerToHost => {
-                        if !seen_peer_listeners.insert(listen_key.clone()) {
-                            return Err(format!(
-                                "zones.{zone_name} duplicate Peer listen address ({listen_key})"
-                            ));
-                        }
+                }
+                MappingDirection::PeerToHost => {
+                    if !seen_peer_listeners.insert(listen_key.clone()) {
+                        return Err(format!("duplicate Peer listen address ({listen_key})"));
                     }
                 }
             }
+        }
 
-            if raw_zone.mappings.is_empty()
-                && host_proxies.is_empty()
-                && raw_zone.peer_proxies.is_empty()
-            {
-                return Err(format!(
-                    "zones.{zone_name} defines no mappings, host_proxies, or peer_proxies"
-                ));
-            }
-
-            zones.insert(
-                zone_name.clone(),
-                ZoneConfig {
-                    name: zone_name,
-                    host_proxies,
-                    peer_proxies: raw_zone.peer_proxies,
-                    mappings: raw_zone.mappings,
-                },
+        if raw.mappings.is_empty() && host_proxies.is_empty() && raw.peer_proxies.is_empty() {
+            return Err(
+                "config must define at least one host_proxies, peer_proxies, or mappings entry"
+                    .to_string(),
             );
         }
 
         Ok(HostConfig {
             root_dir,
-            namespace,
+            host_proxies,
+            peer_proxies: raw.peer_proxies,
+            mappings: raw.mappings,
             transport: raw.transport,
-            zones,
         })
     }
 }
@@ -420,55 +323,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_multi_zone_host_config_and_peer_runtime_json() {
+    fn test_parse_flat_host_config_and_peer_runtime_json() {
         let toml = r#"
 root_dir = "\\\\bgnas.csc.com.cn\\share\\disk_proxy"
-namespace = "Team_A"
+host_proxies = ["mixed://127.0.0.1:10801", "http://127.0.0.1:10811"]
+peer_proxies = ["mixed://127.0.0.1:10891"]
 
 [transport]
 batch_window_ms = 12
 max_batch_bytes = 262144
 poll_interval_ms = 20
-idle_poll_interval_ms = 80
-heartbeat_interval_ms = 1000
-heartbeat_timeout_ms = 6000
-takeover_quiesce_ms = 200
+heartbeat_timeout_ms = 8000
 
-[zones.work]
-host_proxies = ["mixed://127.0.0.1:10801", "http://127.0.0.1:10811"]
-[[zones.work.mappings]]
+[[mappings]]
 host_addr = "127.0.0.1:4001"
 peer_addr = "127.0.0.1:4000"
 
-[zones.dev]
-host_proxies = ["socks5://127.0.0.1:10802"]
-peer_proxies = ["mixed://127.0.0.1:10891"]
-[[zones.dev.mappings]]
-host_addr = "127.0.0.1:4002"
-peer_addr = "127.0.0.1:4000"
-[[zones.dev.mappings]]
+[[mappings]]
 host_addr = "127.0.0.1:9000"
 peer_addr = "127.0.0.1:9001"
 direction = "peer_to_host"
 "#;
 
-        let cfg = parse_host_config(toml).expect("valid multi-zone config");
+        let cfg = parse_host_config(toml).expect("valid flat host config");
         assert_eq!(
             cfg.root_dir,
             PathBuf::from("\\\\bgnas.csc.com.cn\\share\\disk_proxy")
         );
-        assert_eq!(cfg.namespace, "team_a");
-        assert_eq!(cfg.transport.corrupt_grace_ms, 3000);
         assert_eq!(cfg.transport.batch_window_ms, 12);
-        assert_eq!(cfg.transport.takeover_quiesce(), Duration::from_millis(200));
-        assert_eq!(cfg.zones.len(), 2);
+        assert_eq!(cfg.transport.max_batch_bytes, 262_144);
+        assert_eq!(cfg.transport.poll_interval_ms, 20);
+        assert_eq!(cfg.transport.heartbeat_timeout_ms, 8000);
+        assert_eq!(cfg.transport.heartbeat_interval(), Duration::from_secs(1));
+        assert_eq!(cfg.transport.takeover_quiesce(), DEFAULT_TAKEOVER_QUIESCE);
+        assert_eq!(cfg.host_proxies.len(), 2);
+        assert_eq!(cfg.peer_proxies, vec!["mixed://127.0.0.1:10891"]);
+        assert_eq!(cfg.mappings.len(), 2);
 
-        let work = &cfg.zones["work"];
-        assert_eq!(work.host_proxies.len(), 2);
-        assert!(work.peer_proxies.is_empty());
-
-        let dev = &cfg.zones["dev"];
-        let runtime = dev.to_peer_runtime_config();
+        let runtime = cfg.to_peer_runtime_config();
         assert_eq!(runtime.peer_proxies, vec!["mixed://127.0.0.1:10891"]);
         assert_eq!(runtime.reverse_mappings.len(), 1);
         assert_eq!(runtime.reverse_mappings[0].peer_addr, "127.0.0.1:9001");
@@ -509,122 +401,75 @@ direction = "peer_to_host"
     }
 
     #[test]
-    fn test_rejects_cross_zone_host_conflict_and_allows_cross_zone_peer_port_reuse() {
+    fn test_rejects_duplicate_host_or_peer_listeners_and_allows_cross_side_port_reuse() {
         let host_conflict = r#"
 root_dir = "/tmp/disk_proxy"
-[zones.work]
 host_proxies = ["mixed://127.0.0.1:10801"]
-[zones.dev]
-[[zones.dev.mappings]]
+[[mappings]]
 host_addr = "127.0.0.1:10801"
 peer_addr = "127.0.0.1:4000"
 "#;
         let err = parse_host_config(host_conflict).unwrap_err();
-        assert!(
-            err.contains("127.0.0.1:10801") && err.contains("work") && err.contains("dev"),
-            "{err}"
-        );
+        assert!(err.contains("127.0.0.1:10801"), "{err}");
 
-        let same_peer_port_diff_zones = r#"
+        let peer_conflict = r#"
 root_dir = "/tmp/disk_proxy"
-[zones.work]
 peer_proxies = ["mixed://127.0.0.1:10890"]
-[[zones.work.mappings]]
-host_addr = "127.0.0.1:9001"
-peer_addr = "127.0.0.1:9000"
-direction = "peer_to_host"
-
-[zones.dev]
-peer_proxies = ["http://127.0.0.1:10890"]
-[[zones.dev.mappings]]
-host_addr = "127.0.0.1:9002"
-peer_addr = "127.0.0.1:9000"
-direction = "peer_to_host"
-"#;
-        assert!(parse_host_config(same_peer_port_diff_zones).is_ok());
-
-        let same_zone_peer_conflict = r#"
-root_dir = "/tmp/disk_proxy"
-[zones.work]
-peer_proxies = ["mixed://127.0.0.1:10890"]
-[[zones.work.mappings]]
+[[mappings]]
 host_addr = "127.0.0.1:9001"
 peer_addr = "127.0.0.1:10890"
 direction = "peer_to_host"
 "#;
-        assert!(parse_host_config(same_zone_peer_conflict).is_err());
+        let err = parse_host_config(peer_conflict).unwrap_err();
+        assert!(err.contains("127.0.0.1:10890"), "{err}");
+
+        // Host and Peer run on separate machines and may reuse identical local listen ports.
+        let cross_side_same_port = r#"
+root_dir = "/tmp/disk_proxy"
+host_proxies = ["mixed://127.0.0.1:10801"]
+peer_proxies = ["mixed://127.0.0.1:10801"]
+[[mappings]]
+host_addr = "127.0.0.1:9000"
+peer_addr = "127.0.0.1:4000"
+[[mappings]]
+host_addr = "127.0.0.1:4001"
+peer_addr = "127.0.0.1:9000"
+direction = "peer_to_host"
+"#;
+        assert!(parse_host_config(cross_side_same_port).is_ok());
     }
 
     #[test]
-    fn test_rejects_invalid_root_transport_zones_and_legacy_shm_fields() {
-        // Missing or empty root_dir.
+    fn test_rejects_invalid_root_empty_config_and_unknown_fields() {
+        assert!(parse_host_config("host_proxies = [\"mixed://127.0.0.1:1080\"]").is_err());
         assert!(
-            parse_host_config("[zones.default]\nhost_proxies = [\"mixed://127.0.0.1:1080\"]")
-                .is_err()
+            parse_host_config("root_dir = \"   \"\nhost_proxies = [\"mixed://127.0.0.1:1080\"]")
+                .unwrap_err()
+                .contains("root_dir")
         );
-        assert!(
-            parse_host_config(
-                "root_dir = \"   \"\n[zones.default]\nhost_proxies = [\"mixed://127.0.0.1:1080\"]"
-            )
-            .unwrap_err()
-            .contains("root_dir")
-        );
-
-        // Empty zones.
         assert!(
             parse_host_config("root_dir = \"/tmp/dp\"")
                 .unwrap_err()
-                .contains("zone")
+                .contains("at least one")
         );
-
-        // Case-insensitive duplicate zone names.
-        let dup_zone = r#"
-root_dir = "/tmp/dp"
-[zones.Work]
-host_proxies = ["socks5://127.0.0.1:10801"]
-[zones.work]
-host_proxies = ["socks5://127.0.0.1:10802"]
-"#;
         assert!(
-            parse_host_config(dup_zone)
-                .unwrap_err()
-                .contains("duplicate zone")
+            parse_host_config(
+                "root_dir = \"/tmp/dp\"\nunknown_key = true\nhost_proxies = [\"mixed://127.0.0.1:1080\"]"
+            )
+            .is_err()
         );
-
-        // Rejects legacy clipboard/SHM/sandbox fields.
-        let with_clipboard = r#"
-root_dir = "/tmp/dp"
-[clipboard]
-enable = true
-[zones.default]
-host_proxies = ["mixed://127.0.0.1:10801"]
-"#;
-        assert!(parse_host_config(with_clipboard).is_err());
-
-        // Rejects invalid transport tuning.
-        let bad_transport = r#"
-root_dir = "/tmp/dp"
-[transport]
-heartbeat_interval_ms = 3000
-heartbeat_timeout_ms = 4000
-[zones.default]
-host_proxies = ["mixed://127.0.0.1:10801"]
-"#;
         assert!(
-            parse_host_config(bad_transport)
-                .unwrap_err()
-                .contains("heartbeat_timeout_ms")
+            parse_host_config(
+                "root_dir = \"/tmp/dp\"\n[transport]\nunknown_option = 1\nhost_proxies = [\"mixed://127.0.0.1:1080\"]"
+            )
+            .is_err()
         );
-
-        // Empty zone with no proxies or mappings.
-        let empty_zone = r#"
-root_dir = "/tmp/dp"
-[zones.idle]
-"#;
         assert!(
-            parse_host_config(empty_zone)
-                .unwrap_err()
-                .contains("zones.idle")
+            parse_host_config(
+                "root_dir = \"/tmp/dp\"\nhost_proxies = [\"mixed://127.0.0.1:1080\"]\n[transport]\nheartbeat_timeout_ms = 400"
+            )
+            .unwrap_err()
+            .contains("heartbeat_timeout_ms")
         );
     }
 
@@ -633,8 +478,6 @@ root_dir = "/tmp/dp"
         let base = parse_host_config(
             r#"
 root_dir = "/mnt/nas/dp"
-namespace = "default"
-[zones.work]
 host_proxies = ["mixed://127.0.0.1:10801"]
 "#,
         )
@@ -642,8 +485,6 @@ host_proxies = ["mixed://127.0.0.1:10801"]
         let reloaded = parse_host_config(
             r#"
 root_dir = "/mnt/nas/dp"
-namespace = "default"
-[zones.work]
 host_proxies = ["http://127.0.0.1:10802"]
 "#,
         )
@@ -653,84 +494,53 @@ host_proxies = ["http://127.0.0.1:10802"]
         let changed_root = parse_host_config(
             r#"
 root_dir = "/mnt/nas/other"
-namespace = "default"
-[zones.work]
 host_proxies = ["mixed://127.0.0.1:10801"]
 "#,
         )
         .unwrap();
         assert!(base.static_fields_differ(&changed_root));
-
-        let changed_ns = parse_host_config(
-            r#"
-root_dir = "/mnt/nas/dp"
-namespace = "prod"
-[zones.work]
-host_proxies = ["mixed://127.0.0.1:10801"]
-"#,
-        )
-        .unwrap();
-        assert!(base.static_fields_differ(&changed_ns));
     }
 
     #[test]
-    fn test_transport_defaults_and_validation() {
+    fn test_transport_defaults_and_derived_intervals() {
         let def = TransportTuningConfig::default();
         assert_eq!(def.batch_window_ms, 5);
         assert_eq!(def.max_batch_bytes, 524_288);
         assert_eq!(def.poll_interval_ms, 10);
-        assert_eq!(def.idle_poll_interval_ms, 40);
-        assert_eq!(def.corrupt_grace_ms, 3000);
-        assert_eq!(def.heartbeat_interval_ms, 1000);
         assert_eq!(def.heartbeat_timeout_ms, 6000);
-        assert_eq!(def.takeover_quiesce_ms, 150);
+        assert_eq!(def.heartbeat_interval(), Duration::from_millis(1000));
+        assert_eq!(def.takeover_quiesce(), Duration::from_millis(150));
         assert!(def.validate().is_ok());
 
-        let custom_cfg = parse_host_config(
-            r#"
-root_dir = "/tmp/dp"
-[transport]
-corrupt_grace_ms = 2500
-[zones.default]
-host_proxies = ["mixed://127.0.0.1:10801"]
-"#,
-        )
-        .expect("valid transport config");
-        assert_eq!(
-            custom_cfg.transport.corrupt_grace(),
-            Duration::from_millis(2500)
-        );
-        let rt_cfg = custom_cfg.transport.to_transport_config();
-        assert_eq!(rt_cfg.corrupt_grace, Duration::from_millis(2500));
+        let rt = def.to_transport_config();
+        assert_eq!(rt.batch_window, Duration::from_millis(5));
+        assert_eq!(rt.max_batch_bytes, 524_288);
+        assert_eq!(rt.poll_interval, Duration::from_millis(10));
+        assert_eq!(rt.idle_poll_interval(), Duration::from_millis(40));
 
-        // Reject unknown transport fields and zero corrupt_grace_ms.
-        assert!(
-            parse_host_config(
-                "root_dir = \"/tmp/dp\"\n[transport]\nunknown_option = 1\n[zones.default]\nhost_proxies = [\"mixed://127.0.0.1:10801\"]"
-            )
-            .is_err()
-        );
-        assert!(
-            parse_host_config(
-                "root_dir = \"/tmp/dp\"\n[transport]\ncorrupt_grace_ms = 0\n[zones.default]\nhost_proxies = [\"mixed://127.0.0.1:10801\"]"
-            )
-            .unwrap_err()
-            .contains("corrupt_grace")
-        );
+        let fast_hb = TransportTuningConfig {
+            heartbeat_timeout_ms: 600,
+            ..TransportTuningConfig::default()
+        };
+        assert!(fast_hb.validate().is_ok());
+        assert_eq!(fast_hb.heartbeat_interval(), Duration::from_millis(200));
+
+        let mid_hb = TransportTuningConfig {
+            heartbeat_timeout_ms: 2000,
+            ..TransportTuningConfig::default()
+        };
+        assert_eq!(mid_hb.heartbeat_interval(), Duration::from_millis(500));
     }
 
     #[test]
     fn test_example_toml_file_is_valid() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("disk_proxy.toml.example");
         let (_, cfg) = load_host_config_from(&path).expect("disk_proxy.toml.example must be valid");
-        assert!(!cfg.zones.is_empty());
-        assert_eq!(cfg.transport.corrupt_grace_ms, 3000);
+        assert!(!cfg.host_proxies.is_empty());
+        assert!(!cfg.mappings.is_empty());
         assert_eq!(cfg.transport.batch_window_ms, 5);
         assert_eq!(cfg.transport.max_batch_bytes, 524_288);
         assert_eq!(cfg.transport.poll_interval_ms, 10);
-        assert_eq!(cfg.transport.idle_poll_interval_ms, 40);
-        assert_eq!(cfg.transport.heartbeat_interval_ms, 1000);
         assert_eq!(cfg.transport.heartbeat_timeout_ms, 6000);
-        assert_eq!(cfg.transport.takeover_quiesce_ms, 150);
     }
 }
