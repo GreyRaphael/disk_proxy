@@ -1,0 +1,93 @@
+# disk_proxy 多区配置文件示例（仅 Host 节点持有，Peer 节点零配置启动）
+#
+# 使用方式：
+#   1. 复制本文件为可执行文件同目录的 `disk_proxy.toml` 并修改 `root_dir` 与端口；
+#   2. 建议先在双端共享目录上运行磁盘延迟探测，获取推荐的批处理与轮询参数：
+#        disk_proxy probe --root "\\bgnas.csc.com.cn\share\disk_proxy"
+#   3. 启动 Host 节点（全局唯一多区守护进程）：
+#        disk_proxy host                       # 默认读取 exe 同目录 disk_proxy.toml
+#        disk_proxy host -c disk_proxy.toml    # 显式指定配置文件
+#   4. 启动 Peer 节点（零配置文件，按区名自动接收 Host 下发的配置）：
+#        disk_proxy peer work --root "\\bgnas.csc.com.cn\share\disk_proxy"
+#        disk_proxy peer dev  --root "\\bgnas.csc.com.cn\share\disk_proxy"
+#        disk_proxy peer      --root "\\bgnas.csc.com.cn\share\disk_proxy"  # 默认连接 [zones.default]
+#
+# 热重载说明：
+#   保存配置文件约 1 秒后自动生效：支持动态增删区、修改各区 `host_proxies`、
+#   `peer_proxies` 及 `[[zones.<name>.mappings]]`，并通过 `ConfigSync` 实时下发至在线 Peer。
+#   修改全局 `root_dir` 或 `namespace` 需要重启 Host 进程生效。
+
+# 必填：双端共同可访问的共享目录根路径（Windows SMB UNC 路径或映射盘符 / Linux 挂载目录）
+# 注意 TOML 双引号字符串内反斜杠需转义，或使用单引号字面量字符串 `'\\bgnas.csc.com.cn\share\disk_proxy'`。
+root_dir = '\\bgnas.csc.com.cn\share\disk_proxy'
+
+# 可选：全局命名空间（默认 "default"，仅允许 ASCII 字母/数字/`-`/`_`，最多 32 字符）
+# 同一共享目录下并行运行多套独立集群时，可通过不同 namespace 彻底隔离目录。
+namespace = "default"
+
+# -----------------------------------------------------------------------------
+# SMB / NAS 磁盘传输与心跳调优参数（以下均为默认值，按需调整）
+# -----------------------------------------------------------------------------
+# 调优建议（结合 `disk_proxy probe` 输出）：
+#   - 局域网低延迟双节点 SMB NAS（单次原子发布 < 5ms）：默认参数即可获得低延迟与高吞吐；
+#   - 高延迟或元数据 IOPS 受限的企业 NAS：可适当增大 `batch_window_ms`（如 20~40）、
+#     `poll_interval_ms`（如 25~50）和 `idle_poll_interval_ms`（如 100~200）以显著降低目录枚举频次；
+#   - 跨机房/跨网段抖动较大时，可放宽 `heartbeat_timeout_ms`（如 10000~15000）；
+#   - 若目标 NAS / SMB 网关不支持 `ReadDirectoryChangesW` 或频繁断开通知，将
+#     `enable_change_notify = false` 切换为纯轮询模式（默认在不支持时也会自动降级）。
+[transport]
+batch_window_ms = 10           # 出站 DATA 帧合批时间窗（ms），CTRL 帧不等待此窗口
+max_batch_bytes = 524288       # 单个 .bin 批次文件的软字节上限（默认 512 KiB）
+max_inflight_batches = 16      # 未消费 DATA 批次滑动窗口文件数上限（防目录膨胀）
+max_inflight_bytes = 16777216  # 未消费 DATA 批次滑动窗口总字节上限（默认 16 MiB）
+poll_interval_ms = 15          # 活跃期目录轮询间隔（ms）
+idle_poll_interval_ms = 50     # 空闲期目录轮询间隔（ms）
+enable_change_notify = true    # Windows 下启用 ReadDirectoryChangesW 零延迟唤醒
+heartbeat_interval_ms = 1000   # 心跳序号递增发布间隔（ms，跨机无时钟偏移依赖）
+heartbeat_timeout_ms = 6000    # 对端心跳停滞超时判定阈值（ms，须 >= 2 * heartbeat_interval_ms）
+takeover_quiesce_ms = 150      # Host 接管复位前的静止等待窗口（ms）
+
+# -----------------------------------------------------------------------------
+# Zone 1: work（工作区示例）
+# -----------------------------------------------------------------------------
+[zones.work]
+# Host 侧代理网关列表（一区一端口，全部无鉴权）：
+# 支持 4 种协议头：
+#   - mixed://host:port  单端口自动识别 HTTP / HTTPS(CONNECT) / SOCKS5 / SOCKS4/4a（推荐）
+#   - http://host:port   仅 HTTP / HTTPS(CONNECT) 代理
+#   - socks5://host:port 仅 SOCKS5（支持 IPv4 / IPv6 / socks5h 远端域名）
+#   - socks4://host:port 仅 SOCKS4 / SOCKS4a
+host_proxies = [
+    "mixed://127.0.0.1:10801",
+]
+
+# Peer 侧反向代理网关（可选，由 Host 经 ConfigSync 下发给 work 区 Peer 监听）：
+# peer_proxies = [
+#     "mixed://127.0.0.1:10891",
+# ]
+
+# 静态正向端口映射（Host 监听 -> 隧道转发至 Peer 侧目标服务）
+[[zones.work.mappings]]
+host_addr = "127.0.0.1:4001"
+peer_addr = "127.0.0.1:4000"
+direction = "host_to_peer"
+
+# 反向端口映射示例（direction = "peer_to_host"，由 Host 下发到 work 区 Peer 监听）
+# [[zones.work.mappings]]
+# host_addr = "127.0.0.1:9001"
+# peer_addr = "127.0.0.1:9000"
+# direction = "peer_to_host"
+
+# -----------------------------------------------------------------------------
+# Zone 2: dev（开发区示例）
+# -----------------------------------------------------------------------------
+[zones.dev]
+# 一区一端口：不同区的 Host 监听端口不可冲突；不同区的 Peer 监听端口可相同
+host_proxies = [
+    "mixed://127.0.0.1:10802",
+]
+
+[[zones.dev.mappings]]
+host_addr = "127.0.0.1:4002"
+peer_addr = "127.0.0.1:4000"
+direction = "host_to_peer"

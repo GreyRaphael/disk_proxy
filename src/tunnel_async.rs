@@ -364,7 +364,7 @@ impl TunnelAsyncEngine {
     }
 
     /// Number of currently active connection slots.
-    pub(crate) fn conn_count(&self) -> usize {
+    pub fn conn_count(&self) -> usize {
         self.conn_map
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -377,7 +377,7 @@ impl TunnelAsyncEngine {
     }
 
     /// Resolves when the engine shuts down.
-    pub(crate) async fn cancelled(&self) {
+    pub async fn cancelled(&self) {
         wait_for_cancel(self.shutdown.subscribe()).await;
     }
 

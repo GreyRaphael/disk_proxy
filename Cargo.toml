@@ -8,6 +8,10 @@ rust-version = "1.100"
 name = "disk_proxy_lib"
 path = "src/lib.rs"
 
+[[bin]]
+name = "disk_proxy"
+path = "src/main.rs"
+
 [dependencies]
 flexi_logger = { version = "0.31", default-features = false }
 log = "0.4"
