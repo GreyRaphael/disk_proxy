@@ -2,20 +2,22 @@
 #
 # 使用方式：
 #   1. 复制本文件为可执行文件同目录的 `disk_proxy.toml` 并修改 `root_dir` 与端口；
-#   2. 建议先在双端共享目录上运行磁盘延迟探测，获取推荐的批处理与轮询参数：
+#   2. 建议先在双端共享目录上运行磁盘延迟探测（默认同时基准测试 slot 与 spool 并给出推荐）：
 #        disk_proxy probe --root "\\bgnas.csc.com.cn\share\disk_proxy"
 #   3. 启动 Host 节点（全局唯一多区守护进程）：
 #        disk_proxy host                       # 默认读取 exe 同目录 disk_proxy.toml
 #        disk_proxy host -c disk_proxy.toml    # 显式指定配置文件
-#   4. 启动 Peer 节点（零配置文件，按区名自动接收 Host 下发的配置）：
+#   4. 启动 Peer 节点（零配置文件，按区名自动从 session.bin 继承槽位数并接收 Host 下发的配置）：
 #        disk_proxy peer work --root "\\bgnas.csc.com.cn\share\disk_proxy"
 #        disk_proxy peer dev  --root "\\bgnas.csc.com.cn\share\disk_proxy"
 #        disk_proxy peer      --root "\\bgnas.csc.com.cn\share\disk_proxy"  # 默认连接 [zones.default]
+#      若 Host 配置了 `mode = "spool"`，Peer 启动时请加 `--mode spool`。
 #
 # 热重载说明：
 #   保存配置文件约 1 秒后自动生效：支持动态增删区、修改各区 `host_proxies`、
 #   `peer_proxies` 及 `[[zones.<name>.mappings]]`，并通过 `ConfigSync` 实时下发至在线 Peer。
-#   修改全局 `root_dir` 或 `namespace` 需要重启 Host 进程生效。
+#   修改全局 `root_dir`、`namespace` 或传输布局字段（`transport.mode` / `ctrl_slots` / `data_slots`）
+#   需要重启 Host 进程生效。
 
 # 必填：双端共同可访问的共享目录根路径（Windows SMB UNC 路径或映射盘符 / Linux 挂载目录）
 # 注意 TOML 双引号字符串内反斜杠需转义，或使用单引号字面量字符串 `'\\bgnas.csc.com.cn\share\disk_proxy'`。
@@ -28,21 +30,34 @@ namespace = "default"
 # -----------------------------------------------------------------------------
 # SMB / NAS 磁盘传输与心跳调优参数（以下均为默认值，按需调整）
 # -----------------------------------------------------------------------------
+# 传输模式说明：
+#   - mode = "slot"（默认，企业 SMB NAS 首选）：
+#     初始化时预分配固定数量的槽位文件与心跳/ACK 文件，运行期全程使用原地 WriteThrough 写 +
+#     共享句柄读，零文件创建/改名/删除、零 `read_dir` 扫描；实测 Windows 10 + 双节点 SMB NAS
+#     往返延迟（RTT）约 ~60ms（相比 spool 的 ~2027ms 提速 ~30 倍），且彻底消除 NAS 回收站与
+#     短周期快照膨胀问题。Peer 端零配置自动从 `session.bin` 继承 `ctrl_slots` / `data_slots`。
+#   - mode = "spool"（兼容兜底模式）：
+#     每次通信创建 `.tmp` -> 原子 `rename` -> `read_dir` 发现 -> 读后删除；适合不支持原地
+#     覆盖写或存在严格对象版本化的 WebDAV / 云盘 / 对象存储挂载目录。
+#
 # 调优建议（结合 `disk_proxy probe` 输出）：
-#   - 局域网低延迟双节点 SMB NAS（单次原子发布 < 5ms）：默认参数即可获得低延迟与高吞吐；
-#   - 高延迟或元数据 IOPS 受限的企业 NAS：可适当增大 `batch_window_ms`（如 20~40）、
-#     `poll_interval_ms`（如 25~50）和 `idle_poll_interval_ms`（如 100~200）以显著降低目录枚举频次；
+#   - 默认 `slot` 模式下 `batch_window_ms = 5`、`poll_interval_ms = 10`、`idle_poll_interval_ms = 40`
+#     即可在双节点 SMB NAS 上获得低延迟与高吞吐；
+#   - 若高并发大流量吞吐受限于单向在途槽位，可增大 `data_slots`（如 24~32）与 `max_batch_bytes`；
 #   - 跨机房/跨网段抖动较大时，可放宽 `heartbeat_timeout_ms`（如 10000~15000）；
-#   - 若目标 NAS / SMB 网关不支持 `ReadDirectoryChangesW` 或频繁断开通知，将
-#     `enable_change_notify = false` 切换为纯轮询模式（默认在不支持时也会自动降级）。
+#   - `enable_change_notify` 仅在 `mode = "spool"` 下的 Windows 生效（`slot` 模式自动跳过目录监听线程）。
 [transport]
-batch_window_ms = 10           # 出站 DATA 帧合批时间窗（ms），CTRL 帧不等待此窗口
-max_batch_bytes = 524288       # 单个 .bin 批次文件的软字节上限（默认 512 KiB）
-max_inflight_batches = 16      # 未消费 DATA 批次滑动窗口文件数上限（防目录膨胀）
-max_inflight_bytes = 16777216  # 未消费 DATA 批次滑动窗口总字节上限（默认 16 MiB）
-poll_interval_ms = 15          # 活跃期目录轮询间隔（ms）
-idle_poll_interval_ms = 50     # 空闲期目录轮询间隔（ms）
-enable_change_notify = true    # Windows 下启用 ReadDirectoryChangesW 零延迟唤醒
+mode = "slot"                  # 传输模式："slot"（SMB NAS 首选，默认）或 "spool"（WebDAV/云盘兜底）
+ctrl_slots = 8                 # Slot 模式单方向控制环预分配槽位数（范围 2..=256，修改需重启 Host）
+data_slots = 16                # Slot 模式单方向数据环预分配槽位数（范围 2..=256，修改需重启 Host）
+corrupt_grace_ms = 3000        # Slot 模式读端遇到写中撕裂/CRC 校验失败的宽限重试时长（ms）
+batch_window_ms = 5            # 出站 DATA 帧合批时间窗（ms），CTRL 帧不等待此窗口
+max_batch_bytes = 524288       # 单个批次的软字节上限（默认 512 KiB）
+max_inflight_batches = 16      # 未消费 DATA 批次滑动窗口上限（Slot 模式下与 data_slots 取较小值）
+max_inflight_bytes = 16777216  # Spool 模式未消费 DATA 批次总字节上限（默认 16 MiB）
+poll_interval_ms = 10          # 活跃期轮询间隔（ms）
+idle_poll_interval_ms = 40     # 空闲期轮询间隔（ms）
+enable_change_notify = true    # Spool 模式 Windows 下启用 ReadDirectoryChangesW（Slot 模式自动禁用）
 heartbeat_interval_ms = 1000   # 心跳序号递增发布间隔（ms，跨机无时钟偏移依赖）
 heartbeat_timeout_ms = 6000    # 对端心跳停滞超时判定阈值（ms，须 >= 2 * heartbeat_interval_ms）
 takeover_quiesce_ms = 150      # Host 接管复位前的静止等待窗口（ms）

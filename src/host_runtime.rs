@@ -9,7 +9,7 @@ use disk_proxy_lib::config::{HostConfig, ZoneConfig, parse_host_config};
 use disk_proxy_lib::disk_session::{
     DiskSession, HeartbeatTracker, PEER_ONLINE, PEER_RECONNECT_REQ, PEER_STOPPING,
 };
-use disk_proxy_lib::disk_transport::DiskTransportConfig;
+use disk_proxy_lib::disk_transport::{DiskTransportConfig, TransportMode};
 use disk_proxy_lib::listener_manager::{MappingManager, ProxyGatewayManager};
 use disk_proxy_lib::protocol::{HOST_CONN_ID_BASE, Role};
 use disk_proxy_lib::proxy::{
@@ -170,7 +170,7 @@ impl ZoneSupervisor {
         let _ = tokio::task::spawn_blocking(move || session.mark_resetting()).await;
     }
 
-    /// Wait while the zone is offline, keeping `hb_host.json` progressing monotonically until
+    /// Wait while the zone is offline, keeping the Host heartbeat progressing monotonically until
     /// a Peer publishes `PEER_ONLINE` or requests a reconnect reset.
     async fn wait_for_peer_online(
         &mut self,
@@ -204,7 +204,7 @@ impl ZoneSupervisor {
                 );
             }
             warn!(
-                "[Host][zone:{}] Transient initial hb_host.json write error: {err}",
+                "[Host][zone:{}] Transient initial host heartbeat write error: {err}",
                 self.zone_name
             );
         }
@@ -257,7 +257,7 @@ impl ZoneSupervisor {
                         );
                     }
                     warn!(
-                        "[Host][zone:{}] Transient hb_host.json write error: {err}",
+                        "[Host][zone:{}] Transient host heartbeat write error: {err}",
                         self.zone_name
                     );
                 }
@@ -267,12 +267,12 @@ impl ZoneSupervisor {
                 Ok(Some(peer_hb)) => {
                     if peer_hb.session_gen != expected_gen {
                         warn!(
-                            "[Host][zone:{}] Detected straggler hb_peer.json (gen={}, expected={expected_gen}); resetting zone",
+                            "[Host][zone:{}] Detected straggler peer heartbeat (gen={}, expected={expected_gen}); resetting zone",
                             self.zone_name, peer_hb.session_gen
                         );
                         return (
                             Some(session),
-                            IdlePeerEvent::NeedsReset("straggler hb_peer.json generation mismatch"),
+                            IdlePeerEvent::NeedsReset("straggler peer heartbeat generation mismatch"),
                         );
                     }
                     match peer_hb.status {
@@ -308,7 +308,7 @@ impl ZoneSupervisor {
                 Ok(None) => {}
                 Err(err) => {
                     warn!(
-                        "[Host][zone:{}] Transient hb_peer.json read error while idle: {err}",
+                        "[Host][zone:{}] Transient peer heartbeat read error while idle: {err}",
                         self.zone_name
                     );
                 }
@@ -345,6 +345,9 @@ impl ZoneSupervisor {
                         &self.namespace,
                         &self.zone_name,
                         self.takeover_quiesce,
+                        self.transport_cfg.mode,
+                        self.transport_cfg.ctrl_slots,
+                        self.transport_cfg.data_slots,
                         &mut self.stop_rx,
                     )
                     .await
@@ -460,7 +463,7 @@ impl ZoneSupervisor {
                                     break;
                                 }
                                 warn!(
-                                    "[Host][zone:{}] Transient hb_host.json write error: {err}",
+                                    "[Host][zone:{}] Transient host heartbeat write error: {err}",
                                     self.zone_name
                                 );
                             }
@@ -514,7 +517,7 @@ impl ZoneSupervisor {
                             }
                             Err(err) => {
                                 warn!(
-                                    "[Host][zone:{}] Transient hb_peer.json read error: {err}",
+                                    "[Host][zone:{}] Transient peer heartbeat read error: {err}",
                                     self.zone_name
                                 );
                                 if !peer_tracker.is_alive(now) {
@@ -549,6 +552,9 @@ impl ZoneSupervisor {
                 &self.namespace,
                 &self.zone_name,
                 self.takeover_quiesce,
+                self.transport_cfg.mode,
+                self.transport_cfg.ctrl_slots,
+                self.transport_cfg.data_slots,
                 &mut self.stop_rx,
             )
             .await
@@ -560,11 +566,15 @@ impl ZoneSupervisor {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reset_host_session(
     root_dir: &Path,
     namespace: &str,
     zone_name: &str,
     takeover_quiesce: Duration,
+    mode: TransportMode,
+    ctrl_slots: usize,
+    data_slots: usize,
     stop_rx: &mut watch::Receiver<bool>,
 ) -> Option<DiskSession> {
     loop {
@@ -574,8 +584,17 @@ async fn reset_host_session(
         let root = root_dir.to_path_buf();
         let ns = namespace.to_string();
         let z = zone_name.to_string();
-        let handle =
-            tokio::task::spawn_blocking(move || DiskSession::new_host(&root, &ns, &z, takeover_quiesce));
+        let handle = tokio::task::spawn_blocking(move || {
+            DiskSession::new_host_with_mode(
+                &root,
+                &ns,
+                &z,
+                takeover_quiesce,
+                mode,
+                ctrl_slots,
+                data_slots,
+            )
+        });
         let res = tokio::select! {
             biased;
             _ = wait_stopped(stop_rx) => return None,
@@ -584,7 +603,8 @@ async fn reset_host_session(
         match res {
             Ok(Ok(session)) => {
                 info!(
-                    "[Host][zone:{zone_name}] Disk session reset ready (gen={}); waiting for Peer",
+                    "[Host][zone:{zone_name}] Disk session reset ready (mode={}, gen={}); waiting for Peer",
+                    session.mode(),
                     session.session_gen
                 );
                 return Some(session);
@@ -683,13 +703,24 @@ impl HostZoneManager {
         }
 
         let takeover_quiesce = config.transport.takeover_quiesce();
+        let mode = config.transport.mode;
+        let ctrl_slots = config.transport.ctrl_slots;
+        let data_slots = config.transport.data_slots;
         let mut sessions = Vec::with_capacity(bound_zones.len());
         for (zone, _, _) in &bound_zones {
             let root = config.root_dir.clone();
             let ns = config.namespace.clone();
             let z = zone.name.clone();
             let session = tokio::task::spawn_blocking(move || {
-                DiskSession::new_host(&root, &ns, &z, takeover_quiesce)
+                DiskSession::new_host_with_mode(
+                    &root,
+                    &ns,
+                    &z,
+                    takeover_quiesce,
+                    mode,
+                    ctrl_slots,
+                    data_slots,
+                )
             })
             .await
             .map_err(|e| {
@@ -843,8 +874,19 @@ impl HostZoneManager {
             let ns = self.namespace.clone();
             let z = new_zone.name.clone();
             let quiesce = self.takeover_quiesce;
+            let mode = self.transport_cfg.mode;
+            let ctrl_slots = self.transport_cfg.ctrl_slots;
+            let data_slots = self.transport_cfg.data_slots;
             let session = match tokio::task::spawn_blocking(move || {
-                DiskSession::new_host(&root, &ns, &z, quiesce)
+                DiskSession::new_host_with_mode(
+                    &root,
+                    &ns,
+                    &z,
+                    quiesce,
+                    mode,
+                    ctrl_slots,
+                    data_slots,
+                )
             })
             .await
             {
@@ -916,9 +958,12 @@ pub(crate) async fn run_host(
     initial_config: HostConfig,
 ) {
     info!(
-        "Loaded Host config (root={}, namespace={}), {} zone(s): {:?}",
+        "Loaded Host config (root={}, namespace={}, mode={}, ctrl_slots={}, data_slots={}), {} zone(s): {:?}",
         initial_config.root_dir.display(),
         initial_config.namespace,
+        initial_config.transport.mode,
+        initial_config.transport.ctrl_slots,
+        initial_config.transport.data_slots,
         initial_config.zones.len(),
         initial_config.zones.keys().collect::<Vec<_>>()
     );
@@ -997,7 +1042,29 @@ pub(crate) async fn run_host(
                                 info!("[Host] Global root_dir/namespace restored to startup values");
                             }
                         }
-                        if new_config.transport != last_config.transport {
+                        if new_config
+                            .transport
+                            .layout_fields_differ(&last_config.transport)
+                        {
+                            if new_config
+                                .transport
+                                .layout_fields_differ(&initial_config.transport)
+                            {
+                                warn!(
+                                    "[Host] Detected change in transport layout (mode={}, ctrl_slots={}, data_slots={}); restart Host to apply (active: mode={}, ctrl_slots={}, data_slots={})",
+                                    new_config.transport.mode,
+                                    new_config.transport.ctrl_slots,
+                                    new_config.transport.data_slots,
+                                    initial_config.transport.mode,
+                                    initial_config.transport.ctrl_slots,
+                                    initial_config.transport.data_slots,
+                                );
+                            } else {
+                                info!(
+                                    "[Host] Transport layout (mode/ctrl_slots/data_slots) restored to startup values"
+                                );
+                            }
+                        } else if new_config.transport != last_config.transport {
                             warn!(
                                 "[Host] Detected [transport] tuning change; restart Host for full effect"
                             );

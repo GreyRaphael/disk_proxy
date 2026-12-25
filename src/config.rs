@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::disk_session::{
     DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_HEARTBEAT_TIMEOUT, DEFAULT_TAKEOVER_QUIESCE,
 };
-use crate::disk_transport::DiskTransportConfig;
+use crate::disk_transport::{DiskTransportConfig, TransportMode};
 use crate::protocol::{DEFAULT_NAMESPACE, Role, normalize_namespace, normalize_zone_name};
 use crate::proxy::{MappingSpec, ProxyGatewayConfig};
 use crate::util;
@@ -116,6 +116,10 @@ impl PeerRuntimeConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct TransportTuningConfig {
+    pub mode: TransportMode,
+    pub ctrl_slots: usize,
+    pub data_slots: usize,
+    pub corrupt_grace_ms: u64,
     pub batch_window_ms: u64,
     pub max_batch_bytes: usize,
     pub max_inflight_batches: usize,
@@ -132,6 +136,10 @@ impl Default for TransportTuningConfig {
     fn default() -> Self {
         let base = DiskTransportConfig::default();
         Self {
+            mode: base.mode,
+            ctrl_slots: base.ctrl_slots,
+            data_slots: base.data_slots,
+            corrupt_grace_ms: base.corrupt_grace.as_millis() as u64,
             batch_window_ms: base.batch_window.as_millis() as u64,
             max_batch_bytes: base.max_batch_bytes,
             max_inflight_batches: base.max_inflight_batches,
@@ -150,6 +158,10 @@ impl TransportTuningConfig {
     /// Convert into runtime [`DiskTransportConfig`].
     pub fn to_transport_config(&self) -> DiskTransportConfig {
         DiskTransportConfig {
+            mode: self.mode,
+            ctrl_slots: self.ctrl_slots,
+            data_slots: self.data_slots,
+            corrupt_grace: Duration::from_millis(self.corrupt_grace_ms),
             batch_window: Duration::from_millis(self.batch_window_ms),
             max_batch_bytes: self.max_batch_bytes,
             max_inflight_batches: self.max_inflight_batches,
@@ -158,6 +170,10 @@ impl TransportTuningConfig {
             idle_poll_interval: Duration::from_millis(self.idle_poll_interval_ms),
             enable_change_notify: self.enable_change_notify,
         }
+    }
+
+    pub fn corrupt_grace(&self) -> Duration {
+        Duration::from_millis(self.corrupt_grace_ms)
     }
 
     pub fn heartbeat_interval(&self) -> Duration {
@@ -172,8 +188,31 @@ impl TransportTuningConfig {
         Duration::from_millis(self.takeover_quiesce_ms)
     }
 
+    /// Return true if startup-only transport layout fields (`mode`, `ctrl_slots`, `data_slots`)
+    /// differ and require a Host restart to take effect.
+    pub fn layout_fields_differ(&self, other: &Self) -> bool {
+        self.mode != other.mode
+            || self.ctrl_slots != other.ctrl_slots
+            || self.data_slots != other.data_slots
+    }
+
     /// Validate transport and heartbeat invariants.
     pub fn validate(&self) -> Result<(), String> {
+        if !(2..=256).contains(&self.ctrl_slots) {
+            return Err(format!(
+                "transport.ctrl_slots ({}) must be in 2..=256",
+                self.ctrl_slots
+            ));
+        }
+        if !(2..=256).contains(&self.data_slots) {
+            return Err(format!(
+                "transport.data_slots ({}) must be in 2..=256",
+                self.data_slots
+            ));
+        }
+        if self.corrupt_grace_ms == 0 {
+            return Err("transport.corrupt_grace_ms must be > 0".to_string());
+        }
         self.to_transport_config().validate()?;
         if self.heartbeat_interval_ms < 50 {
             return Err(format!(
@@ -460,6 +499,10 @@ direction = "peer_to_host"
             PathBuf::from("\\\\bgnas.csc.com.cn\\share\\disk_proxy")
         );
         assert_eq!(cfg.namespace, "team_a");
+        assert_eq!(cfg.transport.mode, TransportMode::Slot);
+        assert_eq!(cfg.transport.ctrl_slots, 8);
+        assert_eq!(cfg.transport.data_slots, 16);
+        assert_eq!(cfg.transport.corrupt_grace_ms, 3000);
         assert_eq!(cfg.transport.batch_window_ms, 12);
         assert_eq!(cfg.transport.takeover_quiesce(), Duration::from_millis(200));
         assert_eq!(cfg.zones.len(), 2);
@@ -662,10 +705,115 @@ host_proxies = ["mixed://127.0.0.1:10801"]
     }
 
     #[test]
+    fn test_transport_mode_defaults_slot_spool_parsing_and_validation() {
+        let def = TransportTuningConfig::default();
+        assert_eq!(def.mode, TransportMode::Slot);
+        assert_eq!(def.ctrl_slots, 8);
+        assert_eq!(def.data_slots, 16);
+        assert_eq!(def.corrupt_grace_ms, 3000);
+        assert_eq!(def.batch_window_ms, 5);
+        assert_eq!(def.max_batch_bytes, 524_288);
+        assert_eq!(def.max_inflight_batches, 16);
+        assert_eq!(def.max_inflight_bytes, 16_777_216);
+        assert_eq!(def.poll_interval_ms, 10);
+        assert_eq!(def.idle_poll_interval_ms, 40);
+        assert!(def.enable_change_notify);
+        assert_eq!(def.heartbeat_interval_ms, 1000);
+        assert_eq!(def.heartbeat_timeout_ms, 6000);
+        assert_eq!(def.takeover_quiesce_ms, 150);
+        assert!(def.validate().is_ok());
+
+        let slot_cfg = parse_host_config(
+            r#"
+root_dir = "/tmp/dp"
+[transport]
+mode = "slot"
+ctrl_slots = 4
+data_slots = 32
+corrupt_grace_ms = 2500
+[zones.default]
+host_proxies = ["mixed://127.0.0.1:10801"]
+"#,
+        )
+        .expect("valid slot mode config");
+        assert_eq!(slot_cfg.transport.mode, TransportMode::Slot);
+        assert_eq!(slot_cfg.transport.ctrl_slots, 4);
+        assert_eq!(slot_cfg.transport.data_slots, 32);
+        assert_eq!(
+            slot_cfg.transport.corrupt_grace(),
+            Duration::from_millis(2500)
+        );
+        let rt_slot = slot_cfg.transport.to_transport_config();
+        assert_eq!(rt_slot.mode, TransportMode::Slot);
+        assert_eq!(rt_slot.ctrl_slots, 4);
+        assert_eq!(rt_slot.data_slots, 32);
+        assert_eq!(rt_slot.corrupt_grace, Duration::from_millis(2500));
+
+        let spool_cfg = parse_host_config(
+            r#"
+root_dir = "/tmp/dp"
+[transport]
+mode = "spool"
+[zones.default]
+host_proxies = ["mixed://127.0.0.1:10801"]
+"#,
+        )
+        .expect("valid spool mode config");
+        assert_eq!(spool_cfg.transport.mode, TransportMode::Spool);
+        assert_eq!(
+            spool_cfg.transport.to_transport_config().mode,
+            TransportMode::Spool
+        );
+
+        assert!(slot_cfg.transport.layout_fields_differ(&spool_cfg.transport));
+        let mut tweaked_tuning = slot_cfg.transport.clone();
+        tweaked_tuning.batch_window_ms = 20;
+        assert!(!slot_cfg.transport.layout_fields_differ(&tweaked_tuning));
+        tweaked_tuning.data_slots = 12;
+        assert!(slot_cfg.transport.layout_fields_differ(&tweaked_tuning));
+
+        // Reject invalid mode, slot counts, and zero corrupt_grace_ms.
+        assert!(
+            parse_host_config(
+                "root_dir = \"/tmp/dp\"\n[transport]\nmode = \"shm\"\n[zones.default]\nhost_proxies = [\"mixed://127.0.0.1:10801\"]"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_host_config(
+                "root_dir = \"/tmp/dp\"\n[transport]\nctrl_slots = 1\n[zones.default]\nhost_proxies = [\"mixed://127.0.0.1:10801\"]"
+            )
+            .unwrap_err()
+            .contains("ctrl_slots")
+        );
+        assert!(
+            parse_host_config(
+                "root_dir = \"/tmp/dp\"\n[transport]\ndata_slots = 257\n[zones.default]\nhost_proxies = [\"mixed://127.0.0.1:10801\"]"
+            )
+            .unwrap_err()
+            .contains("data_slots")
+        );
+        assert!(
+            parse_host_config(
+                "root_dir = \"/tmp/dp\"\n[transport]\ncorrupt_grace_ms = 0\n[zones.default]\nhost_proxies = [\"mixed://127.0.0.1:10801\"]"
+            )
+            .unwrap_err()
+            .contains("corrupt_grace")
+        );
+    }
+
+    #[test]
     fn test_example_toml_file_is_valid() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("disk_proxy.toml.example");
         let (_, cfg) =
             load_host_config_from(&path).expect("disk_proxy.toml.example must be valid");
         assert!(!cfg.zones.is_empty());
+        assert_eq!(cfg.transport.mode, TransportMode::Slot);
+        assert_eq!(cfg.transport.ctrl_slots, 8);
+        assert_eq!(cfg.transport.data_slots, 16);
+        assert_eq!(cfg.transport.corrupt_grace_ms, 3000);
+        assert_eq!(cfg.transport.batch_window_ms, 5);
+        assert_eq!(cfg.transport.poll_interval_ms, 10);
+        assert_eq!(cfg.transport.idle_poll_interval_ms, 40);
     }
 }

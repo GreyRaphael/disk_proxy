@@ -73,7 +73,8 @@ pub(crate) async fn run_peer(
 ) {
     let zone_dir = disk_io::zone_dir(&root_dir, &namespace, &zone);
     info!(
-        "Starting zero-config Peer: zone={zone}, namespace={namespace}, zone_dir={} (waiting for Host ConfigSync)",
+        "Starting zero-config Peer: zone={zone}, namespace={namespace}, mode={}, zone_dir={} (waiting for Host ConfigSync)",
+        transport_cfg.mode,
         zone_dir.display()
     );
 
@@ -155,12 +156,14 @@ pub(crate) async fn peer_reconnect_loop(
         let reconnect_start = Instant::now();
         let mut last_warn: Option<Instant> = None;
 
+        let mode = transport_cfg.mode;
         info!(
-            "[Peer][zone:{zone}] Waiting for live Host session in {} ...",
+            "[Peer][zone:{zone}] Waiting for live Host session in {} (mode={mode}) ...",
             zone_dir.display()
         );
 
-        // Phase A: Observe Host heartbeat progression (clock-skew-immune) and attach via `attach_managed`.
+        // Phase A: Observe Host heartbeat progression (clock-skew-immune) and attach via
+        // `attach_managed_with_mode` (inheriting `ctrl_slots`/`data_slots` from Host metadata).
         let session = loop {
             if *stop_rx.borrow() {
                 return;
@@ -168,8 +171,8 @@ pub(crate) async fn peer_reconnect_loop(
 
             let zd = zone_dir.clone();
             let poll_handle = tokio::task::spawn_blocking(move || {
-                let meta = DiskSession::read_session_meta(&zd);
-                let hb = DiskSession::read_host_heartbeat_at(&zd);
+                let meta = DiskSession::read_session_meta_with_mode(&zd, mode);
+                let hb = DiskSession::read_host_heartbeat_at_with_mode(&zd, mode);
                 (meta, hb)
             });
 
@@ -225,7 +228,7 @@ pub(crate) async fn peer_reconnect_loop(
                 let z_bg = zone.clone();
                 let tracker_bg = host_tracker;
                 let attach_handle = tokio::task::spawn_blocking(move || {
-                    let res = DiskSession::attach_managed(
+                    let res = DiskSession::attach_managed_with_mode(
                         &root_bg,
                         &ns_bg,
                         &z_bg,
@@ -233,6 +236,7 @@ pub(crate) async fn peer_reconnect_loop(
                         peer_epoch,
                         &tracker_bg,
                         now,
+                        mode,
                     );
                     (tracker_bg, res)
                 });
@@ -288,14 +292,21 @@ pub(crate) async fn peer_reconnect_loop(
 
         let active_gen = session.session_gen;
         let active_host_epoch = session.host_epoch();
+        let mut effective_transport_cfg = transport_cfg.clone();
+        effective_transport_cfg.mode = session.mode();
+        effective_transport_cfg.ctrl_slots = session.ctrl_slots();
+        effective_transport_cfg.data_slots = session.data_slots();
         info!(
-            "[Peer][zone:{zone}] Attached to Host disk session (gen={active_gen}, host_epoch={active_host_epoch}, epoch={peer_epoch}, elapsed {}, polls={retry_count})",
+            "[Peer][zone:{zone}] Attached to Host disk session (mode={}, gen={active_gen}, host_epoch={active_host_epoch}, epoch={peer_epoch}, ctrl_slots={}, data_slots={}, elapsed {}, polls={retry_count})",
+            session.mode(),
+            session.ctrl_slots(),
+            session.data_slots(),
             format_duration(reconnect_start.elapsed())
         );
 
         // Phase B: Run TunnelAsyncEngine, apply ConfigSync, refresh Peer heartbeat, and monitor Host.
         let (engine, unhandled_rx, mut config_rx) =
-            TunnelAsyncEngine::new_with_config_channel(session, transport_cfg.clone());
+            TunnelAsyncEngine::new_with_config_channel(session, effective_transport_cfg);
         engine_tx.send_replace(Some(engine.clone()));
 
         let mut unhandled_fut = Box::pin(process_unhandled_loop(
@@ -371,7 +382,7 @@ pub(crate) async fn peer_reconnect_loop(
                                 break;
                             }
                             warn!(
-                                "[Peer][zone:{zone}] Transient hb_peer.json write error: {err}"
+                                "[Peer][zone:{zone}] Transient peer heartbeat write error: {err}"
                             );
                         }
                     }
@@ -391,7 +402,7 @@ pub(crate) async fn peer_reconnect_loop(
                         Ok(None) => {}
                         Err(err) => {
                             warn!(
-                                "[Peer][zone:{zone}] Transient hb_host.json read error: {err}"
+                                "[Peer][zone:{zone}] Transient host heartbeat read error: {err}"
                             );
                         }
                     }

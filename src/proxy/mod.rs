@@ -167,6 +167,7 @@ pub(crate) mod test_helpers {
             poll_interval: Duration::from_millis(5),
             idle_poll_interval: Duration::from_millis(10),
             enable_change_notify: false,
+            ..DiskTransportConfig::default()
         }
     }
 
