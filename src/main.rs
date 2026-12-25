@@ -715,15 +715,18 @@ mod tests {
     }
 
     async fn wait_for_echo(addr: &str, payload: &[u8], expected: &[u8]) -> Result<(), String> {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(20);
         loop {
+            // Keep connect timeout short (500ms) so polling a not-yet-bound Peer reverse port
+            // doesn't stall for Windows' ~2.1s loopback SYN retry delay before retrying.
             if let Ok(Ok(mut stream)) =
                 timeout(Duration::from_millis(500), TcpStream::connect(addr)).await
                 && stream.write_all(payload).await.is_ok()
             {
                 let mut buf = vec![0u8; expected.len()];
+                // Allow ample time for multi-hop WriteThrough disk slot round-trips on Windows CI.
                 if let Ok(Ok(_)) =
-                    timeout(Duration::from_millis(500), stream.read_exact(&mut buf)).await
+                    timeout(Duration::from_secs(2), stream.read_exact(&mut buf)).await
                     && buf == expected
                 {
                     return Ok(());
@@ -848,7 +851,7 @@ peer_addr = "{extra_echo}"
         // Gracefully stop work Peer -> Host resets work zone -> new work Peer attaches cleanly
         // while `extra` stays uninterrupted.
         work_stop.send_replace(true);
-        let _ = timeout(Duration::from_secs(3), work_handle).await;
+        let _ = timeout(Duration::from_secs(5), work_handle).await;
         wait_for_echo(
             &format!("127.0.0.1:{extra_host_port}"),
             b"still",
@@ -882,8 +885,8 @@ peer_addr = "{extra_echo}"
 
         work_stop3.send_replace(true);
         extra_stop.send_replace(true);
-        let _ = timeout(Duration::from_secs(3), work_handle3).await;
-        let _ = timeout(Duration::from_secs(3), extra_handle).await;
+        let _ = timeout(Duration::from_secs(5), work_handle3).await;
+        let _ = timeout(Duration::from_secs(5), extra_handle).await;
         host_mgr.shutdown().await;
     }
 
@@ -971,7 +974,7 @@ peer_addr = "{echo_addr}"
             .unwrap();
 
         peer_stop.send_replace(true);
-        let _ = timeout(Duration::from_secs(3), peer_handle).await;
+        let _ = timeout(Duration::from_secs(5), peer_handle).await;
         host_mgr_2.shutdown().await;
     }
 }

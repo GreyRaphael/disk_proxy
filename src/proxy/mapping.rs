@@ -235,7 +235,7 @@ mod tests {
         wait_for_empty_slots(&host, &peer).await;
         host.shutdown_all_conns();
         peer.shutdown_all_conns();
-        timeout(Duration::from_secs(2), dispatcher)
+        timeout(Duration::from_secs(5), dispatcher)
             .await
             .unwrap()
             .unwrap();
@@ -252,7 +252,7 @@ mod tests {
         let mut client = TcpStream::connect(proxy).await.expect("连接失败");
         client.write_all(b"early-payload").await.expect("写入失败");
 
-        let pending = timeout(Duration::from_secs(2), unhandled.recv())
+        let pending = timeout(Duration::from_secs(5), unhandled.recv())
             .await
             .expect("等待 CONNECT 超时")
             .expect("unhandled 关闭");
@@ -267,7 +267,7 @@ mod tests {
 
         peer.send_ctrl(Frame::new(pending.conn_id, MsgType::Connected, vec![]))
             .unwrap();
-        let frame = timeout(Duration::from_secs(2), peer_rx.recv())
+        let frame = timeout(Duration::from_secs(5), peer_rx.recv())
             .await
             .expect("Connected 后应收到 Data 帧")
             .expect("通道关闭");
@@ -297,7 +297,7 @@ mod tests {
         ));
 
         let c1 = TcpStream::connect(proxy_addr).await.unwrap();
-        let u1 = timeout(Duration::from_secs(2), unhandled.recv())
+        let u1 = timeout(Duration::from_secs(5), unhandled.recv())
             .await
             .unwrap()
             .unwrap();
@@ -318,7 +318,7 @@ mod tests {
         tokio::task::yield_now().await;
 
         let c2 = TcpStream::connect(proxy_addr).await.unwrap();
-        let u2 = timeout(Duration::from_secs(2), unhandled.recv())
+        let u2 = timeout(Duration::from_secs(5), unhandled.recv())
             .await
             .unwrap()
             .unwrap();
@@ -333,7 +333,7 @@ mod tests {
 
         // Drop spec_tx 立即停止监听任务
         drop(spec_tx);
-        timeout(Duration::from_secs(2), task)
+        timeout(Duration::from_secs(5), task)
             .await
             .unwrap()
             .unwrap();

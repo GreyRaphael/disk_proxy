@@ -519,7 +519,7 @@ mod tests {
             .expect("半关闭后延迟响应不应被截断")
             .unwrap();
         assert_eq!(response, expected);
-        timeout(Duration::from_secs(2), proxy)
+        timeout(Duration::from_secs(5), proxy)
             .await
             .unwrap()
             .unwrap();
@@ -527,7 +527,7 @@ mod tests {
         wait_for_empty_slots(&host, &peer).await;
         host.shutdown_all_conns();
         peer.shutdown_all_conns();
-        timeout(Duration::from_secs(1), dispatcher)
+        timeout(Duration::from_secs(5), dispatcher)
             .await
             .unwrap()
             .unwrap();
@@ -557,7 +557,7 @@ mod tests {
             tx.send(Frame::new(conn_id, MsgType::Data, vec![7; 8 * 1024 * 1024]))
                 .await
                 .unwrap();
-            timeout(Duration::from_secs(2), async {
+            timeout(Duration::from_secs(5), async {
                 while tx.capacity() == 0 {
                     tokio::task::yield_now().await;
                 }
@@ -569,13 +569,13 @@ mod tests {
             if remote_close {
                 peer.send_ctrl(Frame::new(conn_id, MsgType::Close, vec![]))
                     .unwrap();
-                timeout(Duration::from_secs(2), host.conn_cancelled(conn_id))
+                timeout(Duration::from_secs(5), host.conn_cancelled(conn_id))
                     .await
                     .expect("CLOSE 必须直接取消 conn，不依赖代理 rx");
             } else {
                 host.shutdown_all_conns();
             }
-            timeout(Duration::from_secs(1), proxy)
+            timeout(Duration::from_secs(5), proxy)
                 .await
                 .expect("取消必须能打断阻塞的 write_all")
                 .unwrap();
@@ -601,7 +601,7 @@ mod tests {
             .unwrap();
         let mut buf = [0u8; 1];
         assert_eq!(
-            timeout(Duration::from_secs(2), client.read(&mut buf))
+            timeout(Duration::from_secs(5), client.read(&mut buf))
                 .await
                 .unwrap()
                 .unwrap(),
@@ -610,7 +610,7 @@ mod tests {
         assert!(!proxy.is_finished(), "FIN 后仍需等待读半边，不能 abort");
         peer.send_ctrl(Frame::new(conn_id, MsgType::Close, vec![]))
             .unwrap();
-        timeout(Duration::from_secs(2), proxy)
+        timeout(Duration::from_secs(5), proxy)
             .await
             .expect("写半边已完成后 CLOSE 仍须取消读半边")
             .unwrap();
@@ -630,11 +630,11 @@ mod tests {
         let (tx, rx) = mpsc::channel(1);
         let proxy = tokio::spawn(handle_proxy_stream_with_rx(stream, guard, rx, 0));
         drop(tx);
-        timeout(Duration::from_secs(2), proxy)
+        timeout(Duration::from_secs(5), proxy)
             .await
             .unwrap()
             .unwrap();
-        timeout(Duration::from_secs(2), peer.conn_cancelled(conn_id))
+        timeout(Duration::from_secs(5), peer.conn_cancelled(conn_id))
             .await
             .expect("rx 异常必须通知对端 CLOSE");
         assert_eq!(host.conn_count(), 0);
@@ -746,7 +746,9 @@ mod tests {
             .expect("unhandled 通道已关闭");
         spawn_unhandled_conn_handler(peer_engine.clone(), unhandled, Role::Peer);
 
-        timeout(Duration::from_secs(5), host_engine.conn_cancelled(conn_id))
+        // Windows loopback `TcpStream::connect` to a closed port spends ~2.0–2.1s in TCP SYN
+        // retransmissions before returning `WSAECONNREFUSED`; allow ample headroom plus disk RTT.
+        timeout(Duration::from_secs(8), host_engine.conn_cancelled(conn_id))
             .await
             .expect("拨号失败必须通过 MsgType::Close 取消发起方连接");
         if let Ok(frame) = host_rx.try_recv() {
@@ -778,7 +780,7 @@ mod tests {
         ));
 
         client_sock.write_all(b"tail-response").await.unwrap();
-        let data_frame = timeout(Duration::from_secs(2), peer_rx.recv())
+        let data_frame = timeout(Duration::from_secs(5), peer_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -791,7 +793,7 @@ mod tests {
             .unwrap();
         drop(client_sock);
 
-        let fin_frame = timeout(Duration::from_secs(2), peer_rx.recv())
+        let fin_frame = timeout(Duration::from_secs(5), peer_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -800,7 +802,7 @@ mod tests {
         peer.send_data(Frame::new(conn_id, MsgType::Fin, vec![]))
             .await
             .unwrap();
-        timeout(Duration::from_secs(2), proxy)
+        timeout(Duration::from_secs(5), proxy)
             .await
             .unwrap()
             .unwrap();
@@ -826,10 +828,10 @@ mod tests {
             ConnGuard::new(host.clone(), conn_id),
             host_rx,
             12,
-            Duration::from_secs(2),
+            Duration::from_secs(5),
         ));
 
-        let initial_frame = timeout(Duration::from_secs(2), peer_rx.recv())
+        let initial_frame = timeout(Duration::from_secs(5), peer_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -842,7 +844,7 @@ mod tests {
             .unwrap();
         drop(client_sock);
 
-        let fin_frame = timeout(Duration::from_secs(2), peer_rx.recv())
+        let fin_frame = timeout(Duration::from_secs(5), peer_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -860,7 +862,7 @@ mod tests {
             .await
             .unwrap();
 
-        timeout(Duration::from_secs(2), proxy)
+        timeout(Duration::from_secs(5), proxy)
             .await
             .unwrap()
             .unwrap();
@@ -874,7 +876,7 @@ mod tests {
             b"127.0.0.1:1".to_vec(),
         ))
         .unwrap();
-        let sentinel = timeout(Duration::from_secs(2), peer_unhandled.recv())
+        let sentinel = timeout(Duration::from_secs(5), peer_unhandled.recv())
             .await
             .unwrap()
             .unwrap();
@@ -913,7 +915,7 @@ mod tests {
         ));
 
         client_sock.write_all(b"partial-tail").await.unwrap();
-        let data_frame = timeout(Duration::from_secs(2), peer_rx.recv())
+        let data_frame = timeout(Duration::from_secs(5), peer_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -925,18 +927,18 @@ mod tests {
             .unwrap();
         drop(client_sock);
 
-        let fin_frame = timeout(Duration::from_secs(2), peer_rx.recv())
+        let fin_frame = timeout(Duration::from_secs(5), peer_rx.recv())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(fin_frame.msg_type, MsgType::Fin);
 
         // 远端不回复 FIN/Close 时，宽限超时后应退出任务并通过 Close 回收两端槽位
-        timeout(Duration::from_secs(2), proxy)
+        timeout(Duration::from_secs(5), proxy)
             .await
             .unwrap()
             .unwrap();
-        timeout(Duration::from_secs(2), peer.conn_cancelled(conn_id))
+        timeout(Duration::from_secs(5), peer.conn_cancelled(conn_id))
             .await
             .expect("半开超时后必须通过 Close 通知对端释放槽位");
         assert_eq!(host.conn_count(), 0);

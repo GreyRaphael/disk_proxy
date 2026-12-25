@@ -478,7 +478,7 @@ mod tests {
         if version == SocksVersion::Socks5 {
             client.write_all(&[5, 1, 0]).await.unwrap();
             let mut method = [0; 2];
-            timeout(Duration::from_secs(2), client.read_exact(&mut method))
+            timeout(Duration::from_secs(5), client.read_exact(&mut method))
                 .await
                 .unwrap()
                 .unwrap();
@@ -535,7 +535,9 @@ mod tests {
                 10
             }
         ];
-        timeout(Duration::from_secs(2), client.read_exact(&mut reply))
+        // Windows loopback `TcpStream::connect` to a closed port spends ~2.0–2.1s in TCP SYN
+        // retransmissions before returning `WSAECONNREFUSED`; allow ample headroom plus disk RTT.
+        timeout(Duration::from_secs(8), client.read_exact(&mut reply))
             .await
             .expect("SOCKS 应明确回复成功或失败，而不是断开/挂起")
             .unwrap();
@@ -563,14 +565,14 @@ mod tests {
                     );
                 }
             }
-            timeout(Duration::from_secs(2), task)
+            timeout(Duration::from_secs(5), task)
                 .await
                 .unwrap()
                 .unwrap();
             wait_for_empty_slots(&host, &peer).await;
             host.shutdown_all_conns();
             peer.shutdown_all_conns();
-            timeout(Duration::from_secs(1), dispatcher)
+            timeout(Duration::from_secs(5), dispatcher)
                 .await
                 .unwrap()
                 .unwrap();
@@ -584,7 +586,7 @@ mod tests {
             let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let (mut client, task) =
                 spawn_socks_request(host.clone(), version, target.local_addr().unwrap()).await;
-            let pending = timeout(Duration::from_secs(2), unhandled.recv())
+            let pending = timeout(Duration::from_secs(5), unhandled.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -606,7 +608,7 @@ mod tests {
             peer.send_data(Frame::new(pending.conn_id, MsgType::Fin, vec![]))
                 .await
                 .unwrap();
-            timeout(Duration::from_secs(2), task)
+            timeout(Duration::from_secs(5), task)
                 .await
                 .unwrap()
                 .unwrap();
@@ -626,7 +628,7 @@ mod tests {
                 let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let (mut client, task) =
                     spawn_socks_request(host.clone(), version, target.local_addr().unwrap()).await;
-                let pending = timeout(Duration::from_secs(2), unhandled.recv())
+                let pending = timeout(Duration::from_secs(5), unhandled.recv())
                     .await
                     .unwrap()
                     .unwrap();
@@ -646,7 +648,7 @@ mod tests {
                     SocksVersion::Socks4 => assert_eq!(&reply[..2], &[0, 0x5B]),
                     SocksVersion::Socks5 => assert!(matches!(reply[1], 1 | 5)),
                 }
-                timeout(Duration::from_secs(2), task)
+                timeout(Duration::from_secs(5), task)
                     .await
                     .unwrap()
                     .unwrap();
@@ -689,7 +691,7 @@ mod tests {
                 b"127.0.0.1:1".to_vec(),
             ))
             .unwrap();
-            let sentinel = timeout(Duration::from_secs(2), unhandled.recv())
+            let sentinel = timeout(Duration::from_secs(5), unhandled.recv())
                 .await
                 .expect("哨兵帧超时")
                 .expect("unhandled 关闭");
@@ -714,7 +716,7 @@ mod tests {
             .write_all(b"request")
             .await
             .expect("写入失败");
-        let pending = timeout(Duration::from_secs(2), unhandled.recv())
+        let pending = timeout(Duration::from_secs(5), unhandled.recv())
             .await
             .unwrap()
             .unwrap();
@@ -724,7 +726,7 @@ mod tests {
             CloseReason::ConnectionRefused.to_payload(),
         ))
         .unwrap();
-        timeout(Duration::from_secs(2), async {
+        timeout(Duration::from_secs(5), async {
             while host.conn_count() != 0 {
                 sleep(Duration::from_millis(5)).await;
             }
@@ -737,7 +739,7 @@ mod tests {
         // 2. SOCKS5 路径（同时验证客户端仍收到明确的 SOCKS 失败回复）
         let (mut socks_client, task) =
             spawn_socks_request(host.clone(), SocksVersion::Socks5, target).await;
-        let pending = timeout(Duration::from_secs(2), unhandled.recv())
+        let pending = timeout(Duration::from_secs(5), unhandled.recv())
             .await
             .unwrap()
             .unwrap();
@@ -753,7 +755,7 @@ mod tests {
             matches!(reply[1], 1 | 5),
             "对端拒绝时必须回复合法 failure: {reply:?}"
         );
-        timeout(Duration::from_secs(2), task)
+        timeout(Duration::from_secs(5), task)
             .await
             .unwrap()
             .unwrap();
@@ -882,7 +884,7 @@ mod tests {
             .unwrap();
         let mut off_resp = String::new();
         timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(5),
             http_off.read_to_string(&mut off_resp),
         )
         .await
@@ -892,13 +894,13 @@ mod tests {
 
         // 4) Drop cfg_tx 优雅释放监听端口
         drop(cfg_tx);
-        timeout(Duration::from_secs(2), gw_task)
+        timeout(Duration::from_secs(5), gw_task)
             .await
             .unwrap()
             .unwrap();
         host.shutdown_all_conns();
         peer.shutdown_all_conns();
-        timeout(Duration::from_secs(2), dispatcher)
+        timeout(Duration::from_secs(5), dispatcher)
             .await
             .unwrap()
             .unwrap();

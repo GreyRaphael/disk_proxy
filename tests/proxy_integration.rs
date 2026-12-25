@@ -131,6 +131,11 @@ async fn stream_echo_verify(addr: SocketAddr, payload: Vec<u8>) {
     assert_eq!(received, expected, "stream byte corruption detected");
 }
 
+/// Windows loopback `TcpStream::connect` to a closed port (or IPv6-first `localhost` fallback)
+/// spends ~2.0–2.1s in TCP SYN retransmissions before returning `WSAECONNREFUSED`; allow ample
+/// headroom plus disk slot round-trips under CI load.
+const CONNECT_REPLY_TIMEOUT: Duration = Duration::from_secs(8);
+
 async fn socks4_connect(client: &mut TcpStream, target: SocketAddr) -> [u8; 8] {
     let IpAddr::V4(ip) = target.ip() else {
         panic!("IPv4 target required");
@@ -141,7 +146,7 @@ async fn socks4_connect(client: &mut TcpStream, target: SocketAddr) -> [u8; 8] {
     req.push(0x00);
     client.write_all(&req).await.unwrap();
     let mut reply = [0u8; 8];
-    timeout(Duration::from_secs(5), client.read_exact(&mut reply))
+    timeout(CONNECT_REPLY_TIMEOUT, client.read_exact(&mut reply))
         .await
         .unwrap()
         .unwrap();
@@ -157,7 +162,7 @@ async fn socks4a_connect(client: &mut TcpStream, domain: &str, port: u16) -> [u8
     req.push(0x00);
     client.write_all(&req).await.unwrap();
     let mut reply = [0u8; 8];
-    timeout(Duration::from_secs(5), client.read_exact(&mut reply))
+    timeout(CONNECT_REPLY_TIMEOUT, client.read_exact(&mut reply))
         .await
         .unwrap()
         .unwrap();
@@ -185,7 +190,7 @@ async fn socks5_connect_ipv4(client: &mut TcpStream, target: SocketAddr) -> [u8;
     client.write_all(&req).await.unwrap();
 
     let mut reply = [0u8; 10];
-    timeout(Duration::from_secs(5), client.read_exact(&mut reply))
+    timeout(CONNECT_REPLY_TIMEOUT, client.read_exact(&mut reply))
         .await
         .unwrap()
         .unwrap();
@@ -210,7 +215,7 @@ async fn socks5_connect_domain(client: &mut TcpStream, domain: &str, port: u16) 
     client.write_all(&req).await.unwrap();
 
     let mut reply = [0u8; 10];
-    timeout(Duration::from_secs(5), client.read_exact(&mut reply))
+    timeout(CONNECT_REPLY_TIMEOUT, client.read_exact(&mut reply))
         .await
         .unwrap()
         .unwrap();
@@ -359,11 +364,11 @@ async fn test_static_forward_and_reverse_mappings_multi_mb_ring_wraparound() {
     peer_mgr.shutdown_all().await;
     host_engine.shutdown_all_conns();
     peer_engine.shutdown_all_conns();
-    timeout(Duration::from_secs(2), host_dispatch)
+    timeout(Duration::from_secs(5), host_dispatch)
         .await
         .unwrap()
         .unwrap();
-    timeout(Duration::from_secs(2), peer_dispatch)
+    timeout(Duration::from_secs(5), peer_dispatch)
         .await
         .unwrap()
         .unwrap();
@@ -554,7 +559,7 @@ async fn test_dynamic_gateways_all_protocols_both_directions_and_error_replies()
             .unwrap();
         assert!(resp.contains("200 OK") && resp.ends_with("pong"), "{resp}");
     }
-    timeout(Duration::from_secs(2), http_backend)
+    timeout(Duration::from_secs(5), http_backend)
         .await
         .unwrap()
         .unwrap();
@@ -608,7 +613,7 @@ async fn test_dynamic_gateways_all_protocols_both_directions_and_error_replies()
         .await
         .unwrap();
         let mut resp = String::new();
-        timeout(Duration::from_secs(5), ch.read_to_string(&mut resp))
+        timeout(CONNECT_REPLY_TIMEOUT, ch.read_to_string(&mut resp))
             .await
             .unwrap()
             .unwrap();
@@ -619,21 +624,21 @@ async fn test_dynamic_gateways_all_protocols_both_directions_and_error_replies()
 
     drop(host_gw_tx);
     drop(peer_gw_tx);
-    timeout(Duration::from_secs(2), host_gw_task)
+    timeout(Duration::from_secs(5), host_gw_task)
         .await
         .unwrap()
         .unwrap();
-    timeout(Duration::from_secs(2), peer_gw_task)
+    timeout(Duration::from_secs(5), peer_gw_task)
         .await
         .unwrap()
         .unwrap();
     host_engine.shutdown_all_conns();
     peer_engine.shutdown_all_conns();
-    timeout(Duration::from_secs(2), host_dispatch)
+    timeout(Duration::from_secs(5), host_dispatch)
         .await
         .unwrap()
         .unwrap();
-    timeout(Duration::from_secs(2), peer_dispatch)
+    timeout(Duration::from_secs(5), peer_dispatch)
         .await
         .unwrap()
         .unwrap();
@@ -704,7 +709,7 @@ async fn test_tcp_half_close_fin_ordered_after_data_preserves_delayed_response()
     map_task.abort();
     host_engine.shutdown_all_conns();
     peer_engine.shutdown_all_conns();
-    timeout(Duration::from_secs(2), peer_dispatch)
+    timeout(Duration::from_secs(5), peer_dispatch)
         .await
         .unwrap()
         .unwrap();
@@ -836,7 +841,7 @@ async fn test_config_sync_end_to_end_push_and_serve_traffic() {
     peer_gw_mgr.shutdown_all().await;
     host_engine.shutdown_all_conns();
     peer_engine.shutdown_all_conns();
-    timeout(Duration::from_secs(2), host_dispatch)
+    timeout(Duration::from_secs(5), host_dispatch)
         .await
         .unwrap()
         .unwrap();
@@ -985,13 +990,13 @@ async fn test_session_takeover_reuses_preallocated_files_and_heartbeat_recovery(
         );
     }
 
-    timeout(Duration::from_secs(3), host_engine1.cancelled())
+    timeout(Duration::from_secs(5), host_engine1.cancelled())
         .await
         .expect("old host engine must cancel after takeover");
-    timeout(Duration::from_secs(3), peer_engine1.cancelled())
+    timeout(Duration::from_secs(5), peer_engine1.cancelled())
         .await
         .expect("old peer engine must cancel after takeover");
-    timeout(Duration::from_secs(2), peer_dispatch1)
+    timeout(Duration::from_secs(5), peer_dispatch1)
         .await
         .unwrap()
         .unwrap();
@@ -1052,7 +1057,7 @@ async fn test_session_takeover_reuses_preallocated_files_and_heartbeat_recovery(
     map_task.abort();
     host_engine2.shutdown_all_conns();
     peer_engine2.shutdown_all_conns();
-    timeout(Duration::from_secs(2), peer_dispatch2)
+    timeout(Duration::from_secs(5), peer_dispatch2)
         .await
         .unwrap()
         .unwrap();
@@ -1157,14 +1162,14 @@ async fn test_concurrent_16_streams_stress_and_zero_leaked_slots() {
     assert_eq!(peer_engine.conn_count(), 0);
 
     drop(gw_tx);
-    timeout(Duration::from_secs(2), gw_task)
+    timeout(Duration::from_secs(5), gw_task)
         .await
         .unwrap()
         .unwrap();
     map_task.abort();
     host_engine.shutdown_all_conns();
     peer_engine.shutdown_all_conns();
-    timeout(Duration::from_secs(2), peer_dispatch)
+    timeout(Duration::from_secs(5), peer_dispatch)
         .await
         .unwrap()
         .unwrap();
