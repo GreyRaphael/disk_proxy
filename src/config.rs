@@ -118,9 +118,6 @@ impl PeerRuntimeConfig {
 pub struct TransportTuningConfig {
     pub batch_window_ms: u64,
     pub max_batch_bytes: usize,
-    pub ctrl_slots: usize,
-    pub data_slots: usize,
-    pub max_inflight_batches: usize,
     pub poll_interval_ms: u64,
     pub idle_poll_interval_ms: u64,
     pub corrupt_grace_ms: u64,
@@ -135,9 +132,6 @@ impl Default for TransportTuningConfig {
         Self {
             batch_window_ms: base.batch_window.as_millis() as u64,
             max_batch_bytes: base.max_batch_bytes,
-            ctrl_slots: base.ctrl_slots,
-            data_slots: base.data_slots,
-            max_inflight_batches: base.max_inflight_batches,
             poll_interval_ms: base.poll_interval.as_millis() as u64,
             idle_poll_interval_ms: base.idle_poll_interval.as_millis() as u64,
             corrupt_grace_ms: base.corrupt_grace.as_millis() as u64,
@@ -154,9 +148,6 @@ impl TransportTuningConfig {
         DiskTransportConfig {
             batch_window: Duration::from_millis(self.batch_window_ms),
             max_batch_bytes: self.max_batch_bytes,
-            ctrl_slots: self.ctrl_slots,
-            data_slots: self.data_slots,
-            max_inflight_batches: self.max_inflight_batches,
             poll_interval: Duration::from_millis(self.poll_interval_ms),
             idle_poll_interval: Duration::from_millis(self.idle_poll_interval_ms),
             corrupt_grace: Duration::from_millis(self.corrupt_grace_ms),
@@ -179,26 +170,8 @@ impl TransportTuningConfig {
         Duration::from_millis(self.takeover_quiesce_ms)
     }
 
-    /// Return true if startup-only slot layout fields (`ctrl_slots`, `data_slots`)
-    /// differ and require a Host restart to take effect.
-    pub fn layout_fields_differ(&self, other: &Self) -> bool {
-        self.ctrl_slots != other.ctrl_slots || self.data_slots != other.data_slots
-    }
-
     /// Validate transport and heartbeat invariants.
     pub fn validate(&self) -> Result<(), String> {
-        if !(2..=256).contains(&self.ctrl_slots) {
-            return Err(format!(
-                "transport.ctrl_slots ({}) must be in 2..=256",
-                self.ctrl_slots
-            ));
-        }
-        if !(2..=256).contains(&self.data_slots) {
-            return Err(format!(
-                "transport.data_slots ({}) must be in 2..=256",
-                self.data_slots
-            ));
-        }
         if self.corrupt_grace_ms == 0 {
             return Err("transport.corrupt_grace_ms must be > 0".to_string());
         }
@@ -455,7 +428,6 @@ namespace = "Team_A"
 [transport]
 batch_window_ms = 12
 max_batch_bytes = 262144
-max_inflight_batches = 8
 poll_interval_ms = 20
 idle_poll_interval_ms = 80
 heartbeat_interval_ms = 1000
@@ -486,8 +458,6 @@ direction = "peer_to_host"
             PathBuf::from("\\\\bgnas.csc.com.cn\\share\\disk_proxy")
         );
         assert_eq!(cfg.namespace, "team_a");
-        assert_eq!(cfg.transport.ctrl_slots, 8);
-        assert_eq!(cfg.transport.data_slots, 16);
         assert_eq!(cfg.transport.corrupt_grace_ms, 3000);
         assert_eq!(cfg.transport.batch_window_ms, 12);
         assert_eq!(cfg.transport.takeover_quiesce(), Duration::from_millis(200));
@@ -704,13 +674,10 @@ host_proxies = ["mixed://127.0.0.1:10801"]
     }
 
     #[test]
-    fn test_transport_defaults_slot_layout_and_validation() {
+    fn test_transport_defaults_and_validation() {
         let def = TransportTuningConfig::default();
         assert_eq!(def.batch_window_ms, 5);
         assert_eq!(def.max_batch_bytes, 524_288);
-        assert_eq!(def.ctrl_slots, 8);
-        assert_eq!(def.data_slots, 16);
-        assert_eq!(def.max_inflight_batches, 16);
         assert_eq!(def.poll_interval_ms, 10);
         assert_eq!(def.idle_poll_interval_ms, 40);
         assert_eq!(def.corrupt_grace_ms, 3000);
@@ -719,59 +686,29 @@ host_proxies = ["mixed://127.0.0.1:10801"]
         assert_eq!(def.takeover_quiesce_ms, 150);
         assert!(def.validate().is_ok());
 
-        let slot_cfg = parse_host_config(
+        let custom_cfg = parse_host_config(
             r#"
 root_dir = "/tmp/dp"
 [transport]
-ctrl_slots = 4
-data_slots = 32
 corrupt_grace_ms = 2500
 [zones.default]
 host_proxies = ["mixed://127.0.0.1:10801"]
 "#,
         )
-        .expect("valid slot config");
-        assert_eq!(slot_cfg.transport.ctrl_slots, 4);
-        assert_eq!(slot_cfg.transport.data_slots, 32);
+        .expect("valid transport config");
         assert_eq!(
-            slot_cfg.transport.corrupt_grace(),
+            custom_cfg.transport.corrupt_grace(),
             Duration::from_millis(2500)
         );
-        let rt_slot = slot_cfg.transport.to_transport_config();
-        assert_eq!(rt_slot.ctrl_slots, 4);
-        assert_eq!(rt_slot.data_slots, 32);
-        assert_eq!(rt_slot.corrupt_grace, Duration::from_millis(2500));
+        let rt_cfg = custom_cfg.transport.to_transport_config();
+        assert_eq!(rt_cfg.corrupt_grace, Duration::from_millis(2500));
 
-        let mut tweaked_tuning = slot_cfg.transport.clone();
-        tweaked_tuning.batch_window_ms = 20;
-        assert!(!slot_cfg.transport.layout_fields_differ(&tweaked_tuning));
-        tweaked_tuning.data_slots = 12;
-        assert!(slot_cfg.transport.layout_fields_differ(&tweaked_tuning));
-
-        let mut tweaked_ctrl = slot_cfg.transport.clone();
-        tweaked_ctrl.ctrl_slots = 6;
-        assert!(slot_cfg.transport.layout_fields_differ(&tweaked_ctrl));
-
-        // Reject unknown transport fields, invalid slot counts, and zero corrupt_grace_ms.
+        // Reject unknown transport fields and zero corrupt_grace_ms.
         assert!(
             parse_host_config(
                 "root_dir = \"/tmp/dp\"\n[transport]\nunknown_option = 1\n[zones.default]\nhost_proxies = [\"mixed://127.0.0.1:10801\"]"
             )
             .is_err()
-        );
-        assert!(
-            parse_host_config(
-                "root_dir = \"/tmp/dp\"\n[transport]\nctrl_slots = 1\n[zones.default]\nhost_proxies = [\"mixed://127.0.0.1:10801\"]"
-            )
-            .unwrap_err()
-            .contains("ctrl_slots")
-        );
-        assert!(
-            parse_host_config(
-                "root_dir = \"/tmp/dp\"\n[transport]\ndata_slots = 257\n[zones.default]\nhost_proxies = [\"mixed://127.0.0.1:10801\"]"
-            )
-            .unwrap_err()
-            .contains("data_slots")
         );
         assert!(
             parse_host_config(
@@ -787,12 +724,9 @@ host_proxies = ["mixed://127.0.0.1:10801"]
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("disk_proxy.toml.example");
         let (_, cfg) = load_host_config_from(&path).expect("disk_proxy.toml.example must be valid");
         assert!(!cfg.zones.is_empty());
-        assert_eq!(cfg.transport.ctrl_slots, 8);
-        assert_eq!(cfg.transport.data_slots, 16);
         assert_eq!(cfg.transport.corrupt_grace_ms, 3000);
         assert_eq!(cfg.transport.batch_window_ms, 5);
         assert_eq!(cfg.transport.max_batch_bytes, 524_288);
-        assert_eq!(cfg.transport.max_inflight_batches, 16);
         assert_eq!(cfg.transport.poll_interval_ms, 10);
         assert_eq!(cfg.transport.idle_poll_interval_ms, 40);
         assert_eq!(cfg.transport.heartbeat_interval_ms, 1000);

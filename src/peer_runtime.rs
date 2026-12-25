@@ -161,7 +161,7 @@ pub(crate) async fn peer_reconnect_loop(
         );
 
         // Phase A: Observe Host heartbeat progression (clock-skew-immune) and attach via
-        // `attach_managed` (inheriting `ctrl_slots`/`data_slots` from Host metadata).
+        // `attach_managed` (inheriting ring slot count from Host metadata).
         let session = loop {
             if *stop_rx.borrow() {
                 return;
@@ -289,19 +289,15 @@ pub(crate) async fn peer_reconnect_loop(
 
         let active_gen = session.session_gen;
         let active_host_epoch = session.host_epoch();
-        let mut effective_transport_cfg = transport_cfg.clone();
-        effective_transport_cfg.ctrl_slots = session.ctrl_slots();
-        effective_transport_cfg.data_slots = session.data_slots();
         info!(
-            "[Peer][zone:{zone}] Attached to Host disk session (gen={active_gen}, host_epoch={active_host_epoch}, epoch={peer_epoch}, ctrl_slots={}, data_slots={}, elapsed {}, polls={retry_count})",
-            session.ctrl_slots(),
-            session.data_slots(),
+            "[Peer][zone:{zone}] Attached to Host disk session (gen={active_gen}, host_epoch={active_host_epoch}, epoch={peer_epoch}, slots={}, elapsed {}, polls={retry_count})",
+            session.slots(),
             format_duration(reconnect_start.elapsed())
         );
 
         // Phase B: Run TunnelAsyncEngine, apply ConfigSync, refresh Peer heartbeat, and monitor Host.
         let (engine, unhandled_rx, mut config_rx) =
-            TunnelAsyncEngine::new_with_config_channel(session, effective_transport_cfg);
+            TunnelAsyncEngine::new_with_config_channel(session, transport_cfg.clone());
         engine_tx.send_replace(Some(engine.clone()));
 
         let mut unhandled_fut = Box::pin(process_unhandled_loop(

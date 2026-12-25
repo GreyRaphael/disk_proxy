@@ -4,59 +4,33 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
-use crate::disk_transport::BatchKind;
-use crate::protocol::{
-    BATCH_HEADER_LEN, MAX_BATCH_PAYLOAD_LEN, PROTOCOL_MAGIC, PROTOCOL_VERSION, crc32_ieee,
-    crc32_ieee_update,
-};
+use crate::protocol::{BATCH_HEADER_LEN, MAX_BATCH_PAYLOAD_LEN, PROTOCOL_MAGIC, PROTOCOL_VERSION};
 
 const SMB_MAX_RETRIES: u32 = 8;
 const SMB_RETRY_BASE_MS: u64 = 5;
 const SMB_RETRY_MAX_MS: u64 = 50;
 
-const META_MAGIC: [u8; 8] = *b"DSKMETA1";
-const META_HEADER_LEN: usize = 16;
-const META_INITIAL_PROBE_LEN: usize = 4096;
-const MAX_FRAMED_META_PAYLOAD: usize = 1024 * 1024;
-const META_READ_MAX_RETRIES: u32 = 6;
-const META_READ_RETRY_MS: u64 = 5;
+const FIXED_RECORD_MAX_RETRIES: u32 = 6;
+const FIXED_RECORD_RETRY_MS: u64 = 5;
 
 /// Return the zone root directory: `<root>/<namespace>/<zone>`.
 pub fn zone_dir(root: &Path, namespace: &str, zone: &str) -> PathBuf {
     root.join(namespace).join(zone)
 }
 
-/// Return the slot root directory: `<zone_dir>/slots`.
-pub fn slot_root_dir(zone_dir: &Path) -> PathBuf {
-    zone_dir.join("slots")
+/// Return the Host-to-Peer ring directory: `<base_dir>/h2p`.
+pub fn h2p_dir(base_dir: &Path) -> PathBuf {
+    base_dir.join("h2p")
 }
 
-/// Return the Host-to-Peer slot directory: `<zone_dir>/slots/h2p`.
-pub fn h2p_slot_dir(zone_dir: &Path) -> PathBuf {
-    slot_root_dir(zone_dir).join("h2p")
+/// Return the Peer-to-Host ring directory: `<base_dir>/p2h`.
+pub fn p2h_dir(base_dir: &Path) -> PathBuf {
+    base_dir.join("p2h")
 }
 
-/// Return the Peer-to-Host slot directory: `<zone_dir>/slots/p2h`.
-pub fn p2h_slot_dir(zone_dir: &Path) -> PathBuf {
-    slot_root_dir(zone_dir).join("p2h")
-}
-
-/// Return the CTRL slot file path: `<dir>/c_slot_{idx:02}.bin`.
-pub fn ctrl_slot_path(dir: &Path, idx: usize) -> PathBuf {
-    dir.join(format!("c_slot_{idx:02}.bin"))
-}
-
-/// Return the DATA slot file path: `<dir>/d_slot_{idx:02}.bin`.
-pub fn data_slot_path(dir: &Path, idx: usize) -> PathBuf {
-    dir.join(format!("d_slot_{idx:02}.bin"))
-}
-
-/// Return the slot file path for `(kind, slot_idx)` (`c_slot_{slot_idx:02}.bin` or `d_slot_{slot_idx:02}.bin`).
-pub fn slot_file_path(dir: &Path, kind: BatchKind, slot_idx: usize) -> PathBuf {
-    match kind {
-        BatchKind::Ctrl => ctrl_slot_path(dir, slot_idx),
-        BatchKind::Data => data_slot_path(dir, slot_idx),
-    }
+/// Return the slot file path: `<dir>/slot_{idx:02}.bin`.
+pub fn slot_path(dir: &Path, idx: usize) -> PathBuf {
+    dir.join(format!("slot_{idx:02}.bin"))
 }
 
 /// Return the ACK file path: `<dir>/ack.bin`.
@@ -64,19 +38,19 @@ pub fn ack_file_path(dir: &Path) -> PathBuf {
     dir.join("ack.bin")
 }
 
-/// Return the CRC32-framed session metadata path: `<zone_dir>/session.bin`.
-pub fn session_meta_path(zone_dir: &Path) -> PathBuf {
-    zone_dir.join("session.bin")
+/// Return the fixed binary session metadata path: `<base_dir>/session.bin`.
+pub fn session_meta_path(base_dir: &Path) -> PathBuf {
+    base_dir.join("session.bin")
 }
 
-/// Return the Host-exclusive CRC32-framed heartbeat path: `<zone_dir>/hb_host.bin`.
-pub fn host_heartbeat_path(zone_dir: &Path) -> PathBuf {
-    zone_dir.join("hb_host.bin")
+/// Return the Host-exclusive fixed binary heartbeat path: `<base_dir>/hb_host.bin`.
+pub fn host_heartbeat_path(base_dir: &Path) -> PathBuf {
+    base_dir.join("hb_host.bin")
 }
 
-/// Return the Peer-exclusive CRC32-framed heartbeat path: `<zone_dir>/hb_peer.bin`.
-pub fn peer_heartbeat_path(zone_dir: &Path) -> PathBuf {
-    zone_dir.join("hb_peer.bin")
+/// Return the Peer-exclusive fixed binary heartbeat path: `<base_dir>/hb_peer.bin`.
+pub fn peer_heartbeat_path(base_dir: &Path) -> PathBuf {
+    base_dir.join("hb_peer.bin")
 }
 
 #[cfg(windows)]
@@ -228,6 +202,78 @@ pub fn read_file_shared_prefix(path: &Path, max_initial: usize) -> io::Result<Ve
     })
 }
 
+/// Open `path` fresh with full Windows sharing (`share_mode(7)`), read up to `N` bytes into a
+/// stack buffer, and parse a fixed-size CRC32-protected binary record with short torn-write retries.
+///
+/// - Returns `Ok(None)` immediately on `NotFound` or an empty/all-zero pre-allocated file.
+/// - Runs `parse(&buf)` (which verifies magic and CRC32). If the record is truncated or `parse`
+///   returns `None`, retries up to 6 times with 5ms backoff to ride out concurrent mid-writes.
+/// - Returns `Err(InvalidData)` if corruption persists past all retry attempts.
+pub fn read_fixed_record_retry<const N: usize, T, F>(path: &Path, parse: F) -> io::Result<Option<T>>
+where
+    F: Fn(&[u8; N]) -> Option<T>,
+{
+    let mut last_reason = String::new();
+    for attempt in 0..=FIXED_RECORD_MAX_RETRIES {
+        let attempt_res = retry_smb(|| {
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            configure_windows_shared_open(&mut opts, false);
+            let mut file = opts.open(path)?;
+
+            let mut buf = [0u8; N];
+            let mut filled = 0usize;
+            while filled < N {
+                match file.read(&mut buf[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+
+            if filled == 0 || buf[..filled].iter().all(|&b| b == 0) {
+                return Ok(Ok(None));
+            }
+            if filled < N {
+                return Ok(Err(format!("truncated {N}B record ({filled}B read)")));
+            }
+            match parse(&buf) {
+                Some(parsed) => Ok(Ok(Some(parsed))),
+                None => Ok(Err(format!("invalid magic or CRC32 in {N}B record"))),
+            }
+        });
+
+        match attempt_res {
+            Ok(Ok(opt)) => return Ok(opt),
+            Ok(Err(reason)) => {
+                last_reason = reason;
+                if attempt < FIXED_RECORD_MAX_RETRIES {
+                    thread::sleep(Duration::from_millis(FIXED_RECORD_RETRY_MS));
+                    continue;
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "corrupt fixed record in '{}': {last_reason}",
+                        path.display()
+                    ),
+                ));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "corrupt fixed record in '{}': {last_reason}",
+            path.display()
+        ),
+    ))
+}
+
 /// Probe and read a fixed slot batch file in 1 SMB RPC for batches fitting in `initial_probe_len`.
 ///
 /// Opens `path` fresh with Windows `share_mode(7)` and performs an initial read of up to
@@ -314,146 +360,12 @@ pub fn read_slot_batch_bytes(
     }
 }
 
-/// Write a CRC32-framed fixed metadata record in-place via [`write_in_place_writethrough`].
-///
-/// Wire format: `[8B magic "DSKMETA1"][4B payload_len LE][4B crc32 LE][payload]`, where
-/// `crc32` covers header bytes `[0..12]` followed by `payload`. Performs zero file creates,
-/// renames, or deletes when updating an existing pre-allocated metadata file.
-pub fn write_framed_meta(path: &Path, payload: &[u8]) -> io::Result<()> {
-    if payload.len() > MAX_FRAMED_META_PAYLOAD {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "framed metadata payload too large ({}B > {}B)",
-                payload.len(),
-                MAX_FRAMED_META_PAYLOAD
-            ),
-        ));
-    }
-    let mut buf = Vec::with_capacity(META_HEADER_LEN + payload.len());
-    buf.extend_from_slice(&META_MAGIC);
-    buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    let crc = crc32_ieee_update(crc32_ieee(&buf[..12]), payload);
-    buf.extend_from_slice(&crc.to_le_bytes());
-    buf.extend_from_slice(payload);
-    write_in_place_writethrough(path, &buf)
-}
-
-/// Read and verify a CRC32-framed fixed metadata file with short torn-write retries.
-///
-/// - Returns `Ok(None)` immediately on `NotFound` or a zeroed/empty pre-allocated file.
-/// - Verifies magic (`DSKMETA1`), length bounds, and IEEE CRC32, retrying up to 6 times with
-///   5ms backoff when a concurrent writer is mid-overwrite.
-/// - Returns `Err(InvalidData)` if corruption persists past all retry attempts.
-pub fn read_framed_meta_retry(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    let mut last_err_msg = String::new();
-    for attempt in 0..=META_READ_MAX_RETRIES {
-        let attempt_res = retry_smb(|| {
-            let mut opts = OpenOptions::new();
-            opts.read(true);
-            configure_windows_shared_open(&mut opts, false);
-            let mut file = opts.open(path)?;
-
-            let mut buf = vec![0u8; META_INITIAL_PROBE_LEN];
-            let mut filled = 0usize;
-            while filled < META_HEADER_LEN {
-                match file.read(&mut buf[filled..]) {
-                    Ok(0) => break,
-                    Ok(n) => filled += n,
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(err) => return Err(err),
-                }
-            }
-
-            if filled == 0 || buf[..filled.min(META_HEADER_LEN)].iter().all(|&b| b == 0) {
-                return Ok(Ok(None));
-            }
-
-            if filled < META_HEADER_LEN {
-                return Ok(Err(format!(
-                    "truncated framed metadata header ({filled}B < {META_HEADER_LEN}B)"
-                )));
-            }
-            if buf[..8] != META_MAGIC {
-                return Ok(Err(format!(
-                    "invalid framed metadata magic {:?}",
-                    &buf[..8]
-                )));
-            }
-
-            let payload_len = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]) as usize;
-            let expected_crc = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
-            if payload_len > MAX_FRAMED_META_PAYLOAD {
-                return Ok(Err(format!(
-                    "framed metadata payload length {payload_len} exceeds limit {MAX_FRAMED_META_PAYLOAD}"
-                )));
-            }
-
-            let total_len = META_HEADER_LEN + payload_len;
-            if filled < total_len {
-                buf.resize(total_len, 0);
-                while filled < total_len {
-                    match file.read(&mut buf[filled..total_len]) {
-                        Ok(0) => break,
-                        Ok(n) => filled += n,
-                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(err) => return Err(err),
-                    }
-                }
-            }
-            if filled < total_len {
-                return Ok(Err(format!(
-                    "truncated framed metadata payload ({}B < {payload_len}B)",
-                    filled.saturating_sub(META_HEADER_LEN)
-                )));
-            }
-
-            let payload = &buf[META_HEADER_LEN..total_len];
-            let actual_crc = crc32_ieee_update(crc32_ieee(&buf[..12]), payload);
-            if actual_crc != expected_crc {
-                return Ok(Err(format!(
-                    "framed metadata CRC32 mismatch (expected 0x{expected_crc:08X}, computed 0x{actual_crc:08X})"
-                )));
-            }
-
-            Ok(Ok(Some(payload.to_vec())))
-        });
-
-        match attempt_res {
-            Ok(Ok(opt)) => return Ok(opt),
-            Ok(Err(msg)) => {
-                last_err_msg = msg;
-                if attempt < META_READ_MAX_RETRIES {
-                    thread::sleep(Duration::from_millis(META_READ_RETRY_MS));
-                    continue;
-                }
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "corrupt framed metadata in '{}': {last_err_msg}",
-                        path.display()
-                    ),
-                ));
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err),
-        }
-    }
-
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!(
-            "corrupt framed metadata in '{}': {last_err_msg}",
-            path.display()
-        ),
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
+    use crate::protocol::crc32_ieee;
 
     static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -501,33 +413,21 @@ mod tests {
             peer_heartbeat_path(&zd),
             PathBuf::from("/nas/share/prod/zone_a/hb_peer.bin")
         );
+        let h2p = h2p_dir(&zd);
+        let p2h = p2h_dir(&zd);
+        assert_eq!(h2p, PathBuf::from("/nas/share/prod/zone_a/h2p"));
+        assert_eq!(p2h, PathBuf::from("/nas/share/prod/zone_a/p2h"));
         assert_eq!(
-            slot_root_dir(&zd),
-            PathBuf::from("/nas/share/prod/zone_a/slots")
-        );
-        let h2p_s = h2p_slot_dir(&zd);
-        let p2h_s = p2h_slot_dir(&zd);
-        assert_eq!(h2p_s, PathBuf::from("/nas/share/prod/zone_a/slots/h2p"));
-        assert_eq!(p2h_s, PathBuf::from("/nas/share/prod/zone_a/slots/p2h"));
-        assert_eq!(
-            ctrl_slot_path(&h2p_s, 0),
-            PathBuf::from("/nas/share/prod/zone_a/slots/h2p/c_slot_00.bin")
+            slot_path(&h2p, 0),
+            PathBuf::from("/nas/share/prod/zone_a/h2p/slot_00.bin")
         );
         assert_eq!(
-            data_slot_path(&p2h_s, 15),
-            PathBuf::from("/nas/share/prod/zone_a/slots/p2h/d_slot_15.bin")
+            slot_path(&p2h, 15),
+            PathBuf::from("/nas/share/prod/zone_a/p2h/slot_15.bin")
         );
         assert_eq!(
-            slot_file_path(&h2p_s, BatchKind::Ctrl, 7),
-            ctrl_slot_path(&h2p_s, 7)
-        );
-        assert_eq!(
-            slot_file_path(&h2p_s, BatchKind::Data, 12),
-            data_slot_path(&h2p_s, 12)
-        );
-        assert_eq!(
-            ack_file_path(&h2p_s),
-            PathBuf::from("/nas/share/prod/zone_a/slots/h2p/ack.bin")
+            ack_file_path(&h2p),
+            PathBuf::from("/nas/share/prod/zone_a/h2p/ack.bin")
         );
     }
 
@@ -552,21 +452,18 @@ mod tests {
     #[test]
     fn test_ensure_preallocated_file_never_truncates_or_overwrites() {
         let tmp = TempDir::new("io_prealloc");
-        let path = tmp.path().join("nested").join("d_slot_00.bin");
+        let path = tmp.path().join("nested").join("slot_00.bin");
 
         ensure_preallocated_file(&path, 4096).unwrap();
         let bytes = fs::read(&path).unwrap();
         assert_eq!(bytes.len(), 4096);
         assert!(bytes.iter().all(|&b| b == 0));
 
-        // Write a larger payload, then call ensure_preallocated_file with a smaller min_len:
-        // existing content and length must stay completely untouched.
         let payload = vec![0x5Au8; 6000];
         write_in_place_writethrough(&path, &payload).unwrap();
         ensure_preallocated_file(&path, 4096).unwrap();
         assert_eq!(fs::read(&path).unwrap(), payload);
 
-        // Extending a shorter file preserves existing prefix bytes.
         let short = tmp.path().join("short.bin");
         write_in_place_writethrough(&short, b"HEADER").unwrap();
         ensure_preallocated_file(&short, 64).unwrap();
@@ -583,11 +480,9 @@ mod tests {
         ensure_preallocated_file(&path, 4096).unwrap();
 
         write_in_place_writethrough(&path, b"hello-world").unwrap();
-        // File was not truncated.
         assert_eq!(fs::metadata(&path).unwrap().len(), 4096);
         assert_eq!(read_file_shared_prefix(&path, 11).unwrap(), b"hello-world");
 
-        // Overwrite with shorter slice leaves trailing bytes untouched (no truncate).
         write_in_place_writethrough(&path, b"HI").unwrap();
         assert_eq!(fs::metadata(&path).unwrap().len(), 4096);
         assert_eq!(read_file_shared_prefix(&path, 11).unwrap(), b"HIllo-world");
@@ -598,30 +493,24 @@ mod tests {
         use crate::protocol::{Frame, MsgType, encode_batch};
 
         let tmp = TempDir::new("io_slot_read");
-        let path = tmp.path().join("d_slot_00.bin");
+        let path = tmp.path().join("slot_00.bin");
 
-        // Missing file -> Ok(None).
         assert!(read_slot_batch_bytes(&path, 1, 1, 4096).unwrap().is_none());
 
-        // Preallocated zeroed file -> Ok(None).
         ensure_preallocated_file(&path, 4096).unwrap();
         assert!(read_slot_batch_bytes(&path, 1, 1, 4096).unwrap().is_none());
 
-        // Small batch fits in single initial probe read; trailing preallocated bytes are trimmed.
         let small =
             encode_batch(2, 5, &[Frame::new(1, MsgType::Data, b"small".as_slice())]).unwrap();
         write_in_place_writethrough(&path, &small).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().len(), 4096);
 
-        // Wrong generation or lower sequence returns Ok(None).
         assert!(read_slot_batch_bytes(&path, 1, 5, 4096).unwrap().is_none());
         assert!(read_slot_batch_bytes(&path, 2, 6, 4096).unwrap().is_none());
 
-        // Matching gen & seq returns exact batch bytes (no trailing bytes).
         let got_small = read_slot_batch_bytes(&path, 2, 5, 4096).unwrap().unwrap();
         assert_eq!(got_small, small);
 
-        // Large batch (> 16 KiB initial probe) reads remaining bytes from the same open handle.
         let large_payload: Vec<u8> = (0..(40 * 1024)).map(|i| (i % 251) as u8).collect();
         let large = encode_batch(2, 6, &[Frame::new(1, MsgType::Data, large_payload)]).unwrap();
         write_in_place_writethrough(&path, &large).unwrap();
@@ -630,7 +519,6 @@ mod tests {
             .unwrap();
         assert_eq!(got_large, large);
 
-        // Overwriting a larger file with a smaller batch still trims strictly to new payload_len.
         let tiny = encode_batch(2, 7, &[Frame::new(1, MsgType::Data, b"ok".as_slice())]).unwrap();
         write_in_place_writethrough(&path, &tiny).unwrap();
         assert!(fs::metadata(&path).unwrap().len() >= large.len() as u64);
@@ -641,42 +529,57 @@ mod tests {
     }
 
     #[test]
-    fn test_framed_meta_roundtrip_zeroed_and_corrupt() {
-        let tmp = TempDir::new("io_framed_meta");
-        let path = tmp.path().join("session.bin");
+    fn test_read_fixed_record_retry_zeroed_valid_and_corrupt() {
+        let tmp = TempDir::new("io_fixed_record");
+        let path = tmp.path().join("record.bin");
+
+        let encode = |val: u64| -> [u8; 20] {
+            let mut buf = [0u8; 20];
+            buf[0..8].copy_from_slice(b"TESTREC2");
+            buf[8..16].copy_from_slice(&val.to_le_bytes());
+            let crc = crc32_ieee(&buf[..16]);
+            buf[16..20].copy_from_slice(&crc.to_le_bytes());
+            buf
+        };
+        let parse = |buf: &[u8; 20]| -> Option<u64> {
+            if &buf[0..8] != b"TESTREC2" {
+                return None;
+            }
+            let stored = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
+            if crc32_ieee(&buf[..16]) != stored {
+                return None;
+            }
+            Some(u64::from_le_bytes([
+                buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+            ]))
+        };
 
         // Missing -> Ok(None).
-        assert!(read_framed_meta_retry(&path).unwrap().is_none());
-
-        // Zeroed preallocated file -> Ok(None).
-        ensure_preallocated_file(&path, 4096).unwrap();
-        assert!(read_framed_meta_retry(&path).unwrap().is_none());
-
-        // Write & read framed JSON payload in-place without changing file size.
-        write_framed_meta(&path, br#"{"session_gen":1,"status":1}"#).unwrap();
-        assert_eq!(fs::metadata(&path).unwrap().len(), 4096);
         assert_eq!(
-            read_framed_meta_retry(&path).unwrap().unwrap(),
-            br#"{"session_gen":1,"status":1}"#
+            read_fixed_record_retry::<20, _, _>(&path, parse).unwrap(),
+            None
         );
 
-        // Overwrite with a shorter payload (trailing bytes ignored by payload_len + CRC).
-        write_framed_meta(&path, br#"{"gen":2}"#).unwrap();
+        // Zeroed preallocated -> Ok(None).
+        ensure_preallocated_file(&path, 20).unwrap();
         assert_eq!(
-            read_framed_meta_retry(&path).unwrap().unwrap(),
-            br#"{"gen":2}"#
+            read_fixed_record_retry::<20, _, _>(&path, parse).unwrap(),
+            None
         );
 
-        // Large payload exceeding initial 4096B probe still reads completely.
-        let large_meta = vec![b'x'; 10_000];
-        write_framed_meta(&path, &large_meta).unwrap();
-        assert_eq!(read_framed_meta_retry(&path).unwrap().unwrap(), large_meta);
+        // Valid write & read (even with larger preallocated file, trailing bytes ignored).
+        ensure_preallocated_file(&path, 64).unwrap();
+        write_in_place_writethrough(&path, &encode(12345)).unwrap();
+        assert_eq!(
+            read_fixed_record_retry::<20, _, _>(&path, parse).unwrap(),
+            Some(12345)
+        );
 
-        // Persistent CRC corruption fails with InvalidData after retries.
-        let mut raw = fs::read(&path).unwrap();
-        raw[META_HEADER_LEN] ^= 0xFF;
-        write_in_place_writethrough(&path, &raw).unwrap();
-        let err = read_framed_meta_retry(&path).unwrap_err();
+        // Persistent CRC corruption -> InvalidData after retries.
+        let mut corrupt = encode(12345);
+        corrupt[19] ^= 0xFF;
+        write_in_place_writethrough(&path, &corrupt).unwrap();
+        let err = read_fixed_record_retry::<20, _, _>(&path, parse).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

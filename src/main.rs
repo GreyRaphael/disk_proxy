@@ -225,7 +225,7 @@ fn execute_probe(
             slot_path.display()
         )
     })?;
-    disk_io::ensure_preallocated_file(&ack_path, 40).map_err(|e| {
+    disk_io::ensure_preallocated_file(&ack_path, 32).map_err(|e| {
         format!(
             "failed to preallocate ack probe file '{}': {e}",
             ack_path.display()
@@ -233,8 +233,8 @@ fn execute_probe(
     })?;
 
     let mut payload: Vec<u8> = (0..payload_bytes).map(|i| (i % 251) as u8).collect();
-    let mut ack_payload = [0u8; 40];
-    ack_payload[..8].copy_from_slice(b"PRBACK01");
+    let mut ack_payload = [0u8; 32];
+    ack_payload[..8].copy_from_slice(b"PRBACK02");
 
     let mut slot_write_samples = Vec::with_capacity(iterations);
     let mut slot_read_samples = Vec::with_capacity(iterations);
@@ -352,14 +352,12 @@ fn print_probe_report(root: &Path, iterations: usize, payload_bytes: usize, repo
     print_latency_table(&[
         ("slot_write (WT)", report.slot_write),
         ("slot_read (shared)", report.slot_read),
-        ("ack_write (40B WT)", report.ack_write),
-        ("ack_read (40B shared)", report.ack_read),
+        ("ack_write (32B WT)", report.ack_write),
+        ("ack_read (32B shared)", report.ack_read),
         ("slot_cycle (w+r)", report.cycle),
     ]);
     println!();
     println!("Recommended [transport] settings:");
-    println!("  ctrl_slots            = 8");
-    println!("  data_slots            = 16");
     println!("  corrupt_grace_ms      = 3000");
     println!(
         "  batch_window_ms       = {}",
@@ -758,8 +756,6 @@ root_dir = "{root_str}"
 namespace = "rt_test"
 
 [transport]
-ctrl_slots = 4
-data_slots = 6
 batch_window_ms = 2
 poll_interval_ms = 5
 idle_poll_interval_ms = 15
@@ -779,10 +775,7 @@ direction = "peer_to_host"
         );
 
         let cfg = parse_host_config(&base_toml).unwrap();
-        // Zero-config Peer starts with default slot counts (8/16) and inherits 4/6 from Host metadata.
-        let mut peer_transport_cfg = cfg.transport.to_transport_config();
-        peer_transport_cfg.ctrl_slots = 8;
-        peer_transport_cfg.data_slots = 16;
+        let peer_transport_cfg = cfg.transport.to_transport_config();
         let hb_interval = cfg.transport.heartbeat_interval();
         let hb_timeout = cfg.transport.heartbeat_timeout();
 
@@ -903,8 +896,6 @@ root_dir = "{root_str}"
 namespace = "wipe_ns"
 
 [transport]
-ctrl_slots = 4
-data_slots = 6
 batch_window_ms = 2
 poll_interval_ms = 5
 idle_poll_interval_ms = 15

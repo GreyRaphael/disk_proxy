@@ -54,13 +54,10 @@ impl Drop for TempRoot {
     }
 }
 
-fn fast_slot_transport_cfg(ctrl_slots: usize, data_slots: usize) -> DiskTransportConfig {
+fn fast_slot_transport_cfg() -> DiskTransportConfig {
     DiskTransportConfig {
         batch_window: Duration::from_millis(2),
         max_batch_bytes: 256 * 1024,
-        ctrl_slots,
-        data_slots,
-        max_inflight_batches: data_slots,
         poll_interval: Duration::from_millis(5),
         idle_poll_interval: Duration::from_millis(10),
         corrupt_grace: Duration::from_secs(3),
@@ -223,47 +220,30 @@ async fn socks5_connect_domain(client: &mut TcpStream, domain: &str, port: u16) 
 }
 
 /// 1. Static forward (`HostToPeer`) & reverse (`PeerToHost`) multi-MB streaming forcing >8 full
-///    slot ring wrap-arounds (`data_slots = 4`, `max_batch_bytes = 64 KiB`) with strict ACK
+///    slot ring wrap-arounds (`slots = 4`, `max_batch_bytes = 64 KiB`) with strict ACK
 ///    backpressure, zero-config Peer slot inheritance, and zero runtime file creation.
 #[tokio::test]
 async fn test_static_forward_and_reverse_mappings_multi_mb_ring_wraparound() {
     let root = TempRoot::new("slot_wraparound");
-    let host_cfg = DiskTransportConfig {
+    let cfg = DiskTransportConfig {
         batch_window: Duration::from_millis(2),
         max_batch_bytes: 64 * 1024,
-        ctrl_slots: 4,
-        data_slots: 4,
-        max_inflight_batches: 4,
         poll_interval: Duration::from_millis(5),
         idle_poll_interval: Duration::from_millis(10),
         corrupt_grace: Duration::from_secs(3),
     };
-    host_cfg.validate().unwrap();
-
-    // Peer uses default slot counts (8/16) in its local config to verify automatic inheritance
-    // of Host's (4/4) from `session.bin`.
-    let peer_cfg = DiskTransportConfig {
-        batch_window: Duration::from_millis(2),
-        max_batch_bytes: 64 * 1024,
-        ctrl_slots: 8,
-        data_slots: 16,
-        max_inflight_batches: 16,
-        poll_interval: Duration::from_millis(5),
-        idle_poll_interval: Duration::from_millis(10),
-        corrupt_grace: Duration::from_secs(3),
-    };
+    cfg.validate().unwrap();
 
     let host_session =
-        DiskSession::new_host_with_slots(root.path(), "default", "slot_wrap", Duration::ZERO, 4, 4)
+        DiskSession::new_host_with_slots(root.path(), "default", "slot_wrap", Duration::ZERO, 4)
             .expect("init slot host session");
     let zone_dir = host_session.zone_dir().to_path_buf();
     let peer_session =
         DiskSession::attach(root.path(), "default", "slot_wrap", 0).expect("attach peer session");
-    assert_eq!(peer_session.ctrl_slots(), 4);
-    assert_eq!(peer_session.data_slots(), 4);
+    assert_eq!(peer_session.slots(), 4);
 
-    let (host_engine, host_unhandled) = TunnelAsyncEngine::new(host_session, host_cfg);
-    let (peer_engine, peer_unhandled) = TunnelAsyncEngine::new(peer_session, peer_cfg);
+    let (host_engine, host_unhandled) = TunnelAsyncEngine::new(host_session, cfg.clone());
+    let (peer_engine, peer_unhandled) = TunnelAsyncEngine::new(peer_session, cfg);
 
     let host_dispatch = tokio::spawn(process_unhandled_loop(
         host_engine.clone(),
@@ -309,7 +289,7 @@ async fn test_static_forward_and_reverse_mappings_multi_mb_ring_wraparound() {
     assert_eq!(host_mgr.reconcile_mappings(&entries).await.added, 1);
     assert_eq!(peer_mgr.reconcile_mappings(&entries).await.added, 1);
 
-    // 2.5 MiB forward + 2.2 MiB reverse with 64 KiB max_batch_bytes and data_slots = 4
+    // 2.5 MiB forward + 2.2 MiB reverse with 64 KiB max_batch_bytes and slots = 4
     // => >35 batches per direction (>8 full slot ring wrap-arounds with ACK backpressure).
     let fwd_payload: Vec<u8> = (0usize..(2_560 * 1024))
         .map(|i| ((i.wrapping_mul(37) + 11) & 0xFF) as u8)
@@ -331,11 +311,8 @@ async fn test_static_forward_and_reverse_mappings_multi_mb_ring_wraparound() {
 
     wait_for_empty_slots(&host_engine, &peer_engine).await;
 
-    // Verify slot directories contain ONLY the 4 ctrl + 4 data + 1 ack pre-allocated files.
-    for dir in [
-        disk_io::h2p_slot_dir(&zone_dir),
-        disk_io::p2h_slot_dir(&zone_dir),
-    ] {
+    // Verify slot directories contain ONLY the 4 unified slots + 1 ack pre-allocated files.
+    for dir in [disk_io::h2p_dir(&zone_dir), disk_io::p2h_dir(&zone_dir)] {
         let mut names: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(Result::ok)
@@ -346,14 +323,10 @@ async fn test_static_forward_and_reverse_mappings_multi_mb_ring_wraparound() {
             names,
             vec![
                 "ack.bin",
-                "c_slot_00.bin",
-                "c_slot_01.bin",
-                "c_slot_02.bin",
-                "c_slot_03.bin",
-                "d_slot_00.bin",
-                "d_slot_01.bin",
-                "d_slot_02.bin",
-                "d_slot_03.bin",
+                "slot_00.bin",
+                "slot_01.bin",
+                "slot_02.bin",
+                "slot_03.bin",
             ],
             "unexpected files in slot dir {}",
             dir.display()
@@ -380,7 +353,7 @@ async fn test_static_forward_and_reverse_mappings_multi_mb_ring_wraparound() {
 #[tokio::test]
 async fn test_dynamic_gateways_all_protocols_both_directions_and_error_replies() {
     let root = TempRoot::new("dynamic_gateways");
-    let cfg = fast_slot_transport_cfg(8, 16);
+    let cfg = fast_slot_transport_cfg();
     let host_session = DiskSession::new_host(root.path(), "default", "gw", Duration::ZERO).unwrap();
     let peer_session = DiskSession::attach(root.path(), "default", "gw", 0).unwrap();
     let (host_engine, host_unhandled) = TunnelAsyncEngine::new(host_session, cfg.clone());
@@ -648,7 +621,7 @@ async fn test_dynamic_gateways_all_protocols_both_directions_and_error_replies()
 #[tokio::test]
 async fn test_tcp_half_close_fin_ordered_after_data_preserves_delayed_response() {
     let root = TempRoot::new("half_close");
-    let cfg = fast_slot_transport_cfg(8, 16);
+    let cfg = fast_slot_transport_cfg();
     let host_session =
         DiskSession::new_host(root.path(), "default", "fin", Duration::ZERO).unwrap();
     let peer_session = DiskSession::attach(root.path(), "default", "fin", 0).unwrap();
@@ -721,7 +694,7 @@ async fn test_tcp_half_close_fin_ordered_after_data_preserves_delayed_response()
 #[tokio::test]
 async fn test_config_sync_end_to_end_push_and_serve_traffic() {
     let root = TempRoot::new("config_sync");
-    let cfg = fast_slot_transport_cfg(8, 16);
+    let cfg = fast_slot_transport_cfg();
     let host_session =
         DiskSession::new_host(root.path(), "default", "cfg", Duration::ZERO).unwrap();
     let peer_session = DiskSession::attach(root.path(), "default", "cfg", 0).unwrap();
@@ -853,12 +826,12 @@ async fn test_config_sync_end_to_end_push_and_serve_traffic() {
 #[tokio::test]
 async fn test_session_takeover_reuses_preallocated_files_and_heartbeat_recovery() {
     let root = TempRoot::new("slot_takeover");
-    let cfg = fast_slot_transport_cfg(4, 8);
+    let cfg = fast_slot_transport_cfg();
     let peer_epoch = generate_epoch();
     let mut host_hb = HeartbeatTracker::new(DEFAULT_HEARTBEAT_TIMEOUT);
 
     let host1 =
-        DiskSession::new_host_with_slots(root.path(), "default", "slot_rec", Duration::ZERO, 4, 8)
+        DiskSession::new_host_with_slots(root.path(), "default", "slot_rec", Duration::ZERO, 8)
             .unwrap();
     assert_eq!(host1.session_gen, 1);
     let zone_dir = host1.zone_dir().to_path_buf();
@@ -868,12 +841,13 @@ async fn test_session_takeover_reuses_preallocated_files_and_heartbeat_recovery(
     assert!(disk_io::peer_heartbeat_path(&zone_dir).is_file());
 
     let tracked_files = [
-        disk_io::h2p_slot_dir(&zone_dir).join("c_slot_00.bin"),
-        disk_io::h2p_slot_dir(&zone_dir).join("d_slot_00.bin"),
-        disk_io::h2p_slot_dir(&zone_dir).join("ack.bin"),
-        disk_io::p2h_slot_dir(&zone_dir).join("c_slot_00.bin"),
-        disk_io::p2h_slot_dir(&zone_dir).join("d_slot_00.bin"),
-        disk_io::p2h_slot_dir(&zone_dir).join("ack.bin"),
+        disk_io::session_meta_path(&zone_dir),
+        disk_io::host_heartbeat_path(&zone_dir),
+        disk_io::peer_heartbeat_path(&zone_dir),
+        disk_io::slot_path(&disk_io::h2p_dir(&zone_dir), 0),
+        disk_io::ack_file_path(&disk_io::h2p_dir(&zone_dir)),
+        disk_io::slot_path(&disk_io::p2h_dir(&zone_dir), 0),
+        disk_io::ack_file_path(&disk_io::p2h_dir(&zone_dir)),
     ];
     for p in &tracked_files {
         assert!(
@@ -930,8 +904,7 @@ async fn test_session_takeover_reuses_preallocated_files_and_heartbeat_recovery(
     )
     .expect("peer1 managed attach should succeed");
     assert_eq!(peer1.session_gen, 1);
-    assert_eq!(peer1.ctrl_slots(), 4);
-    assert_eq!(peer1.data_slots(), 8);
+    assert_eq!(peer1.slots(), 8);
 
     let (host_engine1, _) = TunnelAsyncEngine::new(host1, cfg.clone());
     let (peer_engine1, peer_unhandled1) = TunnelAsyncEngine::new(peer1, cfg.clone());
@@ -964,7 +937,6 @@ async fn test_session_takeover_reuses_preallocated_files_and_heartbeat_recovery(
         "default",
         "slot_rec",
         Duration::from_millis(20),
-        4,
         8,
     )
     .unwrap();
@@ -1068,16 +1040,10 @@ async fn test_session_takeover_reuses_preallocated_files_and_heartbeat_recovery(
 #[tokio::test]
 async fn test_concurrent_16_streams_stress_and_zero_leaked_slots() {
     let root = TempRoot::new("slot_concurrent_16");
-    let cfg = fast_slot_transport_cfg(8, 8);
-    let host_session = DiskSession::new_host_with_slots(
-        root.path(),
-        "default",
-        "slot_stress",
-        Duration::ZERO,
-        8,
-        8,
-    )
-    .unwrap();
+    let cfg = fast_slot_transport_cfg();
+    let host_session =
+        DiskSession::new_host_with_slots(root.path(), "default", "slot_stress", Duration::ZERO, 8)
+            .unwrap();
     let peer_session = DiskSession::attach(root.path(), "default", "slot_stress", 0).unwrap();
 
     let (host_engine, _) = TunnelAsyncEngine::new(host_session, cfg.clone());

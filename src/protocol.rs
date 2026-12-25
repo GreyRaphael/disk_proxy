@@ -24,7 +24,7 @@ const CONN_ID_OFFSET_MASK: u32 = PEER_CONN_ID_BASE - 1;
 /// Batch file magic bytes.
 pub const PROTOCOL_MAGIC: [u8; 8] = *b"DSKPROXY";
 /// Batch wire format version.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 /// Fixed batch header size in bytes:
 /// `[8B magic][4B version LE][8B session_gen LE][8B batch_seq LE][4B payload_len LE][4B crc32 LE]`.
 pub const BATCH_HEADER_LEN: usize = 36;
@@ -838,6 +838,7 @@ mod tests {
 
     #[test]
     fn test_encode_decode_batch_roundtrip_and_wire_layout() {
+        assert_eq!(PROTOCOL_VERSION, 2);
         // Empty batch roundtrip.
         let empty_raw = encode_batch(7, 0, &[]).unwrap();
         assert_eq!(empty_raw.len(), BATCH_HEADER_LEN);

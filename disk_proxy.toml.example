@@ -15,8 +15,7 @@
 # 热重载说明：
 #   保存配置文件约 1 秒后自动生效：支持动态增删区、修改各区 `host_proxies`、
 #   `peer_proxies` 及 `[[zones.<name>.mappings]]`，并通过 `ConfigSync` 实时下发至在线 Peer。
-#   修改全局 `root_dir`、`namespace` 或槽位布局字段（`transport.ctrl_slots` / `data_slots`）
-#   需要重启 Host 进程生效。
+#   修改全局 `root_dir` 或 `namespace` 需要重启 Host 进程生效。
 
 # 必填：双端共同可访问的共享目录根路径（Windows SMB UNC 路径或映射盘符 / Linux 挂载目录）
 # 注意 TOML 双引号字符串内反斜杠需转义，或使用单引号字面量字符串 `'\\bgnas.csc.com.cn\share\disk_proxy'`。
@@ -30,25 +29,20 @@ namespace = "default"
 # SMB / NAS 固定槽位环传输与心跳调优参数（以下均为默认值，按需调整）
 # -----------------------------------------------------------------------------
 # 架构说明：
-#   初始化时由 Host 一次性预分配固定数量的槽位文件（c_slot_* / d_slot_*）、ACK 文件（ack.bin）
-#   及固定元数据/心跳文件（session.bin / hb_host.bin / hb_peer.bin）。运行期全程使用原地
+#   初始化时由 Host 一次性预分配单方向 16 槽位统一环文件（slot_00..15.bin）、ACK 文件（ack.bin）
+#   及固定二进制元数据/心跳文件（session.bin / hb_host.bin / hb_peer.bin）。运行期全程使用原地
 #   WriteThrough 覆写 + 共享句柄新开读，零文件创建/改名/删除、零目录枚举扫描；在 Windows 10 +
 #   企业双节点 SMB NAS 上实测往返延迟（RTT）约 ~60ms，且彻底消除 NAS 回收站与短周期快照膨胀。
-#   Peer 端零配置自动从 `session.bin` 继承 `ctrl_slots` 与 `data_slots`。
 #
 # 调优建议（结合 `disk_proxy probe` 输出）：
 #   - 默认 `batch_window_ms = 5`、`poll_interval_ms = 10`、`idle_poll_interval_ms = 40`
 #     即可在双节点 SMB NAS 上获得低延迟与高吞吐；
-#   - 若高并发大流量吞吐受限于单向在途槽位，可同步增大 `data_slots` 与 `max_inflight_batches`（如 24~32）
-#     以及 `max_batch_bytes`（如 1048576）；
+#   - 若高并发大流量吞吐受限于单批大小，可增大 `max_batch_bytes`（如 1048576）；
 #   - 跨机房/跨网段抖动较大时，可放宽 `heartbeat_timeout_ms`（如 10000~15000）。
 [transport]
-ctrl_slots = 8                 # 单方向控制环预分配槽位数（范围 2..=256，修改需重启 Host）
-data_slots = 16                # 单方向数据环预分配槽位数（范围 2..=256，修改需重启 Host）
 corrupt_grace_ms = 3000        # 读端遇到并发写中撕裂/CRC 校验失败的宽限重试时长（ms）
 batch_window_ms = 5            # 出站 DATA 帧合批时间窗（ms），CTRL 帧不等待此窗口
 max_batch_bytes = 524288       # 单个批次的软字节上限（默认 512 KiB）
-max_inflight_batches = 16      # 未消费 DATA 批次滑动窗口上限（实际窗口取 min(data_slots, max_inflight_batches)）
 poll_interval_ms = 10          # 活跃期轮询间隔（ms）
 idle_poll_interval_ms = 40     # 空闲期轮询间隔（ms）
 heartbeat_interval_ms = 1000   # 心跳序号递增发布间隔（ms，跨机无时钟偏移依赖）

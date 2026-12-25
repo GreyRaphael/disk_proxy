@@ -4,30 +4,36 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use log::{info, warn};
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 
 use crate::disk_io;
 use crate::disk_transport::{
-    ACK_FILE_LEN, DEFAULT_CTRL_SLOTS, DEFAULT_DATA_SLOTS, DEFAULT_SLOT_PREALLOC_LEN,
-    MAX_RING_SLOTS, MIN_RING_SLOTS, write_ack_file,
+    ACK_FILE_LEN, DEFAULT_SLOT_PREALLOC_LEN, MAX_RING_SLOTS, MIN_RING_SLOTS, RING_SLOTS,
+    write_ack_file,
 };
 use crate::protocol::{
-    PROTOCOL_MAGIC, PROTOCOL_VERSION, Role, next_generation, normalize_namespace,
-    normalize_zone_name,
+    PROTOCOL_VERSION, Role, crc32_ieee, next_generation, normalize_namespace, normalize_zone_name,
 };
 
-/// Expected magic string stored in `session.bin` (matches [`PROTOCOL_MAGIC`]).
-pub const SESSION_MAGIC: &str = "DSKPROXY";
+/// Magic bytes stored in `session.bin` (40B fixed binary record).
+pub const SESSION_MAGIC: [u8; 8] = *b"DSKSES02";
+/// Fixed binary length of `session.bin` in bytes:
+/// `[8B "DSKSES02"][4B version LE][4B status LE][8B session_gen LE][8B host_epoch LE][4B slots LE][4B crc32 LE]`.
+pub const SESSION_RECORD_LEN: usize = 40;
+
+const HOST_HB_MAGIC: [u8; 8] = *b"DSKHBH02";
+/// Fixed binary length of `hb_host.bin` in bytes:
+/// `[8B "DSKHBH02"][8B session_gen LE][8B host_epoch LE][8B hb_seq LE][4B crc32 LE]`.
+pub const HOST_HB_RECORD_LEN: usize = 36;
+
+const PEER_HB_MAGIC: [u8; 8] = *b"DSKHBP02";
+/// Fixed binary length of `hb_peer.bin` in bytes:
+/// `[8B "DSKHBP02"][8B session_gen LE][8B peer_epoch LE][8B hb_seq LE][4B status LE][4B crc32 LE]`.
+pub const PEER_HB_RECORD_LEN: usize = 40;
 
 const _: () = {
-    let expected = SESSION_MAGIC.as_bytes();
-    assert!(expected.len() == PROTOCOL_MAGIC.len());
-    let mut i = 0;
-    while i < PROTOCOL_MAGIC.len() {
-        assert!(expected[i] == PROTOCOL_MAGIC[i]);
-        i += 1;
-    }
+    assert!(SESSION_RECORD_LEN == 40);
+    assert!(HOST_HB_RECORD_LEN == 36);
+    assert!(PEER_HB_RECORD_LEN == 40);
 };
 
 /// Session status: active and ready for Peer attach and data exchange.
@@ -51,46 +57,164 @@ pub const DEFAULT_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(6);
 /// Default quiesce window after publishing `STATUS_RESETTING` during Host takeover.
 pub const DEFAULT_TAKEOVER_QUIESCE: Duration = Duration::from_millis(150);
 
-fn default_ctrl_slots() -> usize {
-    DEFAULT_CTRL_SLOTS
-}
-
-fn default_data_slots() -> usize {
-    DEFAULT_DATA_SLOTS
-}
-
-/// Host-owned session metadata written as CRC32-framed JSON into `session.bin`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Host-owned session metadata stored as a fixed 40-byte CRC32-protected binary record in `session.bin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionMeta {
-    pub magic: String,
     pub version: u32,
-    pub session_gen: u64,
     pub status: u32,
+    pub session_gen: u64,
     pub host_epoch: u64,
-    #[serde(default = "default_ctrl_slots")]
-    pub ctrl_slots: usize,
-    #[serde(default = "default_data_slots")]
-    pub data_slots: usize,
+    pub slots: usize,
 }
 
-/// Host-owned heartbeat file written as CRC32-framed JSON into `hb_host.bin`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Host-owned heartbeat stored as a fixed 36-byte CRC32-protected binary record in `hb_host.bin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostHeartbeat {
     pub session_gen: u64,
     pub host_epoch: u64,
     pub hb_seq: u64,
 }
 
-/// Peer-owned heartbeat and lifecycle state written as CRC32-framed JSON into `hb_peer.bin`.
+/// Peer-owned heartbeat and lifecycle state stored as a fixed 40-byte CRC32-protected binary record
+/// in `hb_peer.bin`.
 ///
 /// During normal runtime only Peer writes this file; Host resets it to `PEER_OFFLINE`
 /// exclusively during generation initialization/takeover after `STATUS_RESETTING`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerHeartbeat {
     pub session_gen: u64,
     pub peer_epoch: u64,
     pub status: u32,
     pub hb_seq: u64,
+}
+
+fn encode_session_meta(meta: &SessionMeta) -> [u8; SESSION_RECORD_LEN] {
+    let mut buf = [0u8; SESSION_RECORD_LEN];
+    buf[0..8].copy_from_slice(&SESSION_MAGIC);
+    buf[8..12].copy_from_slice(&meta.version.to_le_bytes());
+    buf[12..16].copy_from_slice(&meta.status.to_le_bytes());
+    buf[16..24].copy_from_slice(&meta.session_gen.to_le_bytes());
+    buf[24..32].copy_from_slice(&meta.host_epoch.to_le_bytes());
+    buf[32..36].copy_from_slice(&(meta.slots as u32).to_le_bytes());
+    let crc = crc32_ieee(&buf[..36]);
+    buf[36..40].copy_from_slice(&crc.to_le_bytes());
+    buf
+}
+
+fn parse_session_meta(buf: &[u8; SESSION_RECORD_LEN]) -> Option<SessionMeta> {
+    if buf[0..8] != SESSION_MAGIC {
+        return None;
+    }
+    let stored_crc = u32::from_le_bytes([buf[36], buf[37], buf[38], buf[39]]);
+    if crc32_ieee(&buf[..36]) != stored_crc {
+        return None;
+    }
+    let version = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+    let status = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
+    let session_gen = u64::from_le_bytes([
+        buf[16], buf[17], buf[18], buf[19], buf[20], buf[21], buf[22], buf[23],
+    ]);
+    let host_epoch = u64::from_le_bytes([
+        buf[24], buf[25], buf[26], buf[27], buf[28], buf[29], buf[30], buf[31],
+    ]);
+    let raw_slots = u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]) as usize;
+    let slots = if raw_slots == 0 {
+        RING_SLOTS
+    } else {
+        raw_slots
+    };
+    Some(SessionMeta {
+        version,
+        status,
+        session_gen,
+        host_epoch,
+        slots,
+    })
+}
+
+fn write_session_meta(path: &Path, meta: &SessionMeta) -> io::Result<()> {
+    disk_io::write_in_place_writethrough(path, &encode_session_meta(meta))
+}
+
+fn encode_host_heartbeat(hb: &HostHeartbeat) -> [u8; HOST_HB_RECORD_LEN] {
+    let mut buf = [0u8; HOST_HB_RECORD_LEN];
+    buf[0..8].copy_from_slice(&HOST_HB_MAGIC);
+    buf[8..16].copy_from_slice(&hb.session_gen.to_le_bytes());
+    buf[16..24].copy_from_slice(&hb.host_epoch.to_le_bytes());
+    buf[24..32].copy_from_slice(&hb.hb_seq.to_le_bytes());
+    let crc = crc32_ieee(&buf[..32]);
+    buf[32..36].copy_from_slice(&crc.to_le_bytes());
+    buf
+}
+
+fn parse_host_heartbeat(buf: &[u8; HOST_HB_RECORD_LEN]) -> Option<HostHeartbeat> {
+    if buf[0..8] != HOST_HB_MAGIC {
+        return None;
+    }
+    let stored_crc = u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]);
+    if crc32_ieee(&buf[..32]) != stored_crc {
+        return None;
+    }
+    let session_gen = u64::from_le_bytes([
+        buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+    ]);
+    let host_epoch = u64::from_le_bytes([
+        buf[16], buf[17], buf[18], buf[19], buf[20], buf[21], buf[22], buf[23],
+    ]);
+    let hb_seq = u64::from_le_bytes([
+        buf[24], buf[25], buf[26], buf[27], buf[28], buf[29], buf[30], buf[31],
+    ]);
+    Some(HostHeartbeat {
+        session_gen,
+        host_epoch,
+        hb_seq,
+    })
+}
+
+fn write_host_heartbeat(path: &Path, hb: &HostHeartbeat) -> io::Result<()> {
+    disk_io::write_in_place_writethrough(path, &encode_host_heartbeat(hb))
+}
+
+fn encode_peer_heartbeat(hb: &PeerHeartbeat) -> [u8; PEER_HB_RECORD_LEN] {
+    let mut buf = [0u8; PEER_HB_RECORD_LEN];
+    buf[0..8].copy_from_slice(&PEER_HB_MAGIC);
+    buf[8..16].copy_from_slice(&hb.session_gen.to_le_bytes());
+    buf[16..24].copy_from_slice(&hb.peer_epoch.to_le_bytes());
+    buf[24..32].copy_from_slice(&hb.hb_seq.to_le_bytes());
+    buf[32..36].copy_from_slice(&hb.status.to_le_bytes());
+    let crc = crc32_ieee(&buf[..36]);
+    buf[36..40].copy_from_slice(&crc.to_le_bytes());
+    buf
+}
+
+fn parse_peer_heartbeat(buf: &[u8; PEER_HB_RECORD_LEN]) -> Option<PeerHeartbeat> {
+    if buf[0..8] != PEER_HB_MAGIC {
+        return None;
+    }
+    let stored_crc = u32::from_le_bytes([buf[36], buf[37], buf[38], buf[39]]);
+    if crc32_ieee(&buf[..36]) != stored_crc {
+        return None;
+    }
+    let session_gen = u64::from_le_bytes([
+        buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+    ]);
+    let peer_epoch = u64::from_le_bytes([
+        buf[16], buf[17], buf[18], buf[19], buf[20], buf[21], buf[22], buf[23],
+    ]);
+    let hb_seq = u64::from_le_bytes([
+        buf[24], buf[25], buf[26], buf[27], buf[28], buf[29], buf[30], buf[31],
+    ]);
+    let status = u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]);
+    Some(PeerHeartbeat {
+        session_gen,
+        peer_epoch,
+        status,
+        hb_seq,
+    })
+}
+
+fn write_peer_heartbeat(path: &Path, hb: &PeerHeartbeat) -> io::Result<()> {
+    disk_io::write_in_place_writethrough(path, &encode_peer_heartbeat(hb))
 }
 
 /// Generate a monotonic, non-zero, process-unique epoch identifier.
@@ -256,51 +380,22 @@ fn dir_has_subdir(parent: &Path, expected_name: &str) -> io::Result<bool> {
     }
 }
 
-fn write_json_framed<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
-    let data =
-        serde_json::to_vec(value).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    disk_io::write_framed_meta(path, &data)
-}
-
-fn read_json_framed<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
-    let Some(bytes) = disk_io::read_framed_meta_retry(path)? else {
-        return Ok(None);
-    };
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
-}
-
-fn validate_slot_counts(ctrl_slots: usize, data_slots: usize) -> Result<(), String> {
-    if !(MIN_RING_SLOTS..=MAX_RING_SLOTS).contains(&ctrl_slots) {
+fn validate_slot_count(slots: usize) -> Result<(), String> {
+    if !(MIN_RING_SLOTS..=MAX_RING_SLOTS).contains(&slots) {
         return Err(format!(
-            "ctrl_slots ({ctrl_slots}) must be in {MIN_RING_SLOTS}..={MAX_RING_SLOTS}"
-        ));
-    }
-    if !(MIN_RING_SLOTS..=MAX_RING_SLOTS).contains(&data_slots) {
-        return Err(format!(
-            "data_slots ({data_slots}) must be in {MIN_RING_SLOTS}..={MAX_RING_SLOTS}"
+            "ring slots ({slots}) must be in {MIN_RING_SLOTS}..={MAX_RING_SLOTS}"
         ));
     }
     Ok(())
 }
 
-fn preallocate_slot_lane_files(
-    dir: &Path,
-    ctrl_slots: usize,
-    data_slots: usize,
-) -> Result<(), String> {
+fn preallocate_ring_files(dir: &Path, slots: usize) -> Result<(), String> {
     std::fs::create_dir_all(dir)
-        .map_err(|err| format!("Failed to create slot directory {}: {err}", dir.display()))?;
-    for idx in 0..ctrl_slots {
-        let p = disk_io::ctrl_slot_path(dir, idx);
+        .map_err(|err| format!("Failed to create ring directory {}: {err}", dir.display()))?;
+    for idx in 0..slots {
+        let p = disk_io::slot_path(dir, idx);
         disk_io::ensure_preallocated_file(&p, DEFAULT_SLOT_PREALLOC_LEN)
-            .map_err(|err| format!("Failed to pre-allocate CTRL slot {}: {err}", p.display()))?;
-    }
-    for idx in 0..data_slots {
-        let p = disk_io::data_slot_path(dir, idx);
-        disk_io::ensure_preallocated_file(&p, DEFAULT_SLOT_PREALLOC_LEN)
-            .map_err(|err| format!("Failed to pre-allocate DATA slot {}: {err}", p.display()))?;
+            .map_err(|err| format!("Failed to pre-allocate ring slot {}: {err}", p.display()))?;
     }
     let ack = disk_io::ack_file_path(dir);
     disk_io::ensure_preallocated_file(&ack, ACK_FILE_LEN)
@@ -318,13 +413,6 @@ fn validate_ready_session(zone_dir: &Path, stale_gen: u64) -> Result<SessionMeta
         })?
         .ok_or_else(|| format!("session.bin not found in {}", zone_dir.display()))?;
 
-    if meta.magic != SESSION_MAGIC {
-        return Err(format!(
-            "Session magic mismatch in {}: got '{}', expected '{SESSION_MAGIC}'",
-            zone_dir.display(),
-            meta.magic
-        ));
-    }
     if meta.version != PROTOCOL_VERSION {
         return Err(format!(
             "Session version mismatch in {}: got {}, expected {PROTOCOL_VERSION}",
@@ -353,32 +441,24 @@ fn validate_ready_session(zone_dir: &Path, stale_gen: u64) -> Result<SessionMeta
         ));
     }
 
-    validate_slot_counts(meta.ctrl_slots, meta.data_slots)?;
+    validate_slot_count(meta.slots)?;
 
-    let slot_root = disk_io::slot_root_dir(zone_dir);
-    let has_slots = dir_has_subdir(zone_dir, "slots")
+    let has_h2p = dir_has_subdir(zone_dir, "h2p")
         .map_err(|err| format!("Failed to scan {}: {err}", zone_dir.display()))?;
-    if !has_slots {
-        return Err(format!(
-            "Slot directory 'slots' missing in {}",
-            zone_dir.display()
-        ));
-    }
-    let has_h2p = dir_has_subdir(&slot_root, "h2p")
-        .map_err(|err| format!("Failed to scan {}: {err}", slot_root.display()))?;
-    let has_p2h = dir_has_subdir(&slot_root, "p2h")
-        .map_err(|err| format!("Failed to scan {}: {err}", slot_root.display()))?;
+    let has_p2h = dir_has_subdir(zone_dir, "p2h")
+        .map_err(|err| format!("Failed to scan {}: {err}", zone_dir.display()))?;
     if !has_h2p || !has_p2h {
         return Err(format!(
-            "Slot subdirectories h2p/p2h missing in {}",
-            slot_root.display()
+            "Ring subdirectories h2p/p2h missing in {}",
+            zone_dir.display()
         ));
     }
 
     Ok(meta)
 }
 
-/// Cross-machine disk/SMB fixed-slot session handle managing generation isolation and split-file heartbeats.
+/// Cross-machine disk/SMB single-ring session handle managing generation isolation and split-file
+/// fixed binary heartbeats.
 #[derive(Debug)]
 pub struct DiskSession {
     zone_dir: PathBuf,
@@ -387,43 +467,35 @@ pub struct DiskSession {
     host_epoch: u64,
     local_epoch: u64,
     hb_seq: AtomicU64,
-    ctrl_slots: usize,
-    data_slots: usize,
+    slots: usize,
 }
 
 impl DiskSession {
-    /// Initialize a new Host session using the default slot counts (`8` CTRL / `16` DATA).
+    /// Initialize a new Host session using the default 16-slot unified ring per direction.
     pub fn new_host(
         root: &Path,
         namespace: &str,
         zone: &str,
         takeover_quiesce: Duration,
     ) -> Result<Self, String> {
-        Self::new_host_with_slots(
-            root,
-            namespace,
-            zone,
-            takeover_quiesce,
-            DEFAULT_CTRL_SLOTS,
-            DEFAULT_DATA_SLOTS,
-        )
+        Self::new_host_with_slots(root, namespace, zone, takeover_quiesce, RING_SLOTS)
     }
 
-    /// Initialize a new Host session or take over an existing valid zone directory with explicit
-    /// `(ctrl_slots, data_slots)`.
+    /// Initialize a new Host session or take over an existing valid zone directory with an explicit
+    /// ring slot count (`2..=256`).
     ///
-    /// Writes CRC32-framed `session.bin`/`hb_*.bin` in-place, pre-allocates
-    /// `slots/{h2p,p2h}/{c_slot_*,d_slot_*,ack.bin}` without truncating or deleting existing files,
-    /// and resets both `ack.bin` files to `(next_gen, 0, 0)` after `STATUS_RESETTING` + `takeover_quiesce`.
+    /// Writes fixed-size binary CRC32 records (`session.bin`, `hb_host.bin`, `hb_peer.bin`)
+    /// in-place, pre-allocates `h2p/slot_00..{slots-1}.bin`, `h2p/ack.bin`,
+    /// `p2h/slot_00..{slots-1}.bin`, `p2h/ack.bin` without truncating or deleting existing files,
+    /// and resets both `ack.bin` files to `(next_gen, 0)` after `STATUS_RESETTING` + `takeover_quiesce`.
     pub fn new_host_with_slots(
         root: &Path,
         namespace: &str,
         zone: &str,
         takeover_quiesce: Duration,
-        ctrl_slots: usize,
-        data_slots: usize,
+        slots: usize,
     ) -> Result<Self, String> {
-        validate_slot_counts(ctrl_slots, data_slots)?;
+        validate_slot_count(slots)?;
 
         let ns = normalize_namespace(namespace)?;
         let z = normalize_zone_name(zone)?;
@@ -445,13 +517,6 @@ impl DiskSession {
         let (old_gen, takeover) = match existing {
             None => (0, false),
             Some(meta) => {
-                if meta.magic != SESSION_MAGIC {
-                    return Err(format!(
-                        "Refusing takeover in {}: foreign session magic '{}' (expected '{SESSION_MAGIC}')",
-                        zone_dir.display(),
-                        meta.magic
-                    ));
-                }
                 if meta.version > PROTOCOL_VERSION {
                     return Err(format!(
                         "Refusing takeover in {}: newer protocol version {} > supported {PROTOCOL_VERSION}",
@@ -474,15 +539,13 @@ impl DiskSession {
 
         if takeover {
             let resetting_meta = SessionMeta {
-                magic: SESSION_MAGIC.to_string(),
                 version: PROTOCOL_VERSION,
-                session_gen: old_gen,
                 status: STATUS_RESETTING,
+                session_gen: old_gen,
                 host_epoch,
-                ctrl_slots,
-                data_slots,
+                slots,
             };
-            write_json_framed(&disk_io::session_meta_path(&zone_dir), &resetting_meta).map_err(
+            write_session_meta(&disk_io::session_meta_path(&zone_dir), &resetting_meta).map_err(
                 |err| {
                     format!(
                         "Failed to publish STATUS_RESETTING in {}: {err}",
@@ -496,31 +559,29 @@ impl DiskSession {
             }
         }
 
-        // Pre-allocate metadata & fixed slot ring files without truncating/deleting existing ones.
-        for meta_file in [
-            disk_io::session_meta_path(&zone_dir),
-            disk_io::host_heartbeat_path(&zone_dir),
-            disk_io::peer_heartbeat_path(&zone_dir),
+        // Pre-allocate fixed metadata & ring slot files without truncating/deleting existing ones.
+        for (meta_file, len) in [
+            (disk_io::session_meta_path(&zone_dir), SESSION_RECORD_LEN),
+            (disk_io::host_heartbeat_path(&zone_dir), HOST_HB_RECORD_LEN),
+            (disk_io::peer_heartbeat_path(&zone_dir), PEER_HB_RECORD_LEN),
         ] {
-            disk_io::ensure_preallocated_file(&meta_file, DEFAULT_SLOT_PREALLOC_LEN).map_err(
-                |err| {
-                    format!(
-                        "Failed to pre-allocate metadata file {}: {err}",
-                        meta_file.display()
-                    )
-                },
-            )?;
+            disk_io::ensure_preallocated_file(&meta_file, len).map_err(|err| {
+                format!(
+                    "Failed to pre-allocate metadata file {}: {err}",
+                    meta_file.display()
+                )
+            })?;
         }
 
-        let h2p = disk_io::h2p_slot_dir(&zone_dir);
-        let p2h = disk_io::p2h_slot_dir(&zone_dir);
-        preallocate_slot_lane_files(&h2p, ctrl_slots, data_slots)?;
-        preallocate_slot_lane_files(&p2h, ctrl_slots, data_slots)?;
+        let h2p = disk_io::h2p_dir(&zone_dir);
+        let p2h = disk_io::p2h_dir(&zone_dir);
+        preallocate_ring_files(&h2p, slots)?;
+        preallocate_ring_files(&p2h, slots)?;
 
         // Reset both ACK files for the new generation after takeover_quiesce.
-        write_ack_file(&h2p, session_gen, 0, 0)
+        write_ack_file(&h2p, session_gen, 0)
             .map_err(|err| format!("Failed to reset h2p ack.bin in {}: {err}", h2p.display()))?;
-        write_ack_file(&p2h, session_gen, 0, 0)
+        write_ack_file(&p2h, session_gen, 0)
             .map_err(|err| format!("Failed to reset p2h ack.bin in {}: {err}", p2h.display()))?;
 
         let initial_peer_hb = PeerHeartbeat {
@@ -529,7 +590,7 @@ impl DiskSession {
             status: PEER_OFFLINE,
             hb_seq: 0,
         };
-        write_json_framed(&disk_io::peer_heartbeat_path(&zone_dir), &initial_peer_hb).map_err(
+        write_peer_heartbeat(&disk_io::peer_heartbeat_path(&zone_dir), &initial_peer_hb).map_err(
             |err| {
                 format!(
                     "Failed to reset hb_peer.bin in {}: {err}",
@@ -543,7 +604,7 @@ impl DiskSession {
             host_epoch,
             hb_seq: 1,
         };
-        write_json_framed(&disk_io::host_heartbeat_path(&zone_dir), &initial_host_hb).map_err(
+        write_host_heartbeat(&disk_io::host_heartbeat_path(&zone_dir), &initial_host_hb).map_err(
             |err| {
                 format!(
                     "Failed to write initial host heartbeat in {}: {err}",
@@ -553,15 +614,13 @@ impl DiskSession {
         )?;
 
         let ready_meta = SessionMeta {
-            magic: SESSION_MAGIC.to_string(),
             version: PROTOCOL_VERSION,
-            session_gen,
             status: STATUS_READY,
+            session_gen,
             host_epoch,
-            ctrl_slots,
-            data_slots,
+            slots,
         };
-        write_json_framed(&disk_io::session_meta_path(&zone_dir), &ready_meta).map_err(|err| {
+        write_session_meta(&disk_io::session_meta_path(&zone_dir), &ready_meta).map_err(|err| {
             format!(
                 "Failed to publish STATUS_READY in {}: {err}",
                 zone_dir.display()
@@ -569,7 +628,7 @@ impl DiskSession {
         })?;
 
         info!(
-            "Host disk session initialized in {} (gen={session_gen}, slots={ctrl_slots}/{data_slots}{})",
+            "Host disk session initialized in {} (gen={session_gen}, slots={slots}{})",
             zone_dir.display(),
             if takeover { ", takeover" } else { "" }
         );
@@ -581,14 +640,13 @@ impl DiskSession {
             host_epoch,
             local_epoch: host_epoch,
             hb_seq: AtomicU64::new(1),
-            ctrl_slots,
-            data_slots,
+            slots,
         })
     }
 
     /// Lightweight Peer attach for tests: validates `session.bin` (magic, version, READY,
-    /// `session_gen != stale_gen`) and `slots/{h2p,p2h}` directories, automatically inheriting
-    /// `ctrl_slots` and `data_slots` from Host metadata without modifying `hb_peer.bin`.
+    /// `session_gen != stale_gen`) and `h2p`/`p2h` directories, automatically inheriting `slots`
+    /// from Host metadata without modifying `hb_peer.bin`.
     pub fn attach(
         root: &Path,
         namespace: &str,
@@ -601,11 +659,10 @@ impl DiskSession {
         let meta = validate_ready_session(&zone_dir, stale_gen)?;
 
         info!(
-            "Peer attached to disk session in {} (gen={}, slots={}/{})",
+            "Peer attached to disk session in {} (gen={}, slots={})",
             zone_dir.display(),
             meta.session_gen,
-            meta.ctrl_slots,
-            meta.data_slots
+            meta.slots
         );
 
         Ok(Self {
@@ -615,14 +672,13 @@ impl DiskSession {
             host_epoch: meta.host_epoch,
             local_epoch: generate_epoch(),
             hb_seq: AtomicU64::new(0),
-            ctrl_slots: meta.ctrl_slots,
-            data_slots: meta.data_slots,
+            slots: meta.slots,
         })
     }
 
     /// Managed production Peer attach:
-    /// - Validates `session.bin` and `slots/{h2p,p2h}` directories.
-    /// - Automatically inherits `ctrl_slots` and `data_slots` from Host metadata (zero-config Peer).
+    /// - Validates `session.bin` and `h2p`/`p2h` directories.
+    /// - Automatically inherits `slots` from Host metadata (zero-config Peer).
     /// - Requires `host_hb` to confirm live monotonic heartbeat progression for this exact `session_gen`.
     /// - Checks `hb_peer.bin`: if a crashed peer left status != `PEER_OFFLINE`, publishes
     ///   `PEER_RECONNECT_REQ` + `peer_epoch` and returns a retryable error so Host advances to `gen + 1`.
@@ -683,7 +739,7 @@ impl DiskSession {
                     status: PEER_RECONNECT_REQ,
                     hb_seq: 0,
                 };
-                write_json_framed(&disk_io::peer_heartbeat_path(&zone_dir), &req).map_err(
+                write_peer_heartbeat(&disk_io::peer_heartbeat_path(&zone_dir), &req).map_err(
                     |err| {
                         format!(
                             "Failed to write PEER_RECONNECT_REQ in {}: {err}",
@@ -716,12 +772,14 @@ impl DiskSession {
             status: PEER_ONLINE,
             hb_seq: 1,
         };
-        write_json_framed(&disk_io::peer_heartbeat_path(&zone_dir), &online_hb).map_err(|err| {
-            format!(
-                "Failed to publish PEER_ONLINE in {}: {err}",
-                zone_dir.display()
-            )
-        })?;
+        write_peer_heartbeat(&disk_io::peer_heartbeat_path(&zone_dir), &online_hb).map_err(
+            |err| {
+                format!(
+                    "Failed to publish PEER_ONLINE in {}: {err}",
+                    zone_dir.display()
+                )
+            },
+        )?;
 
         // Re-verify session.bin in case Host started a takeover simultaneously.
         let confirm = Self::read_session_meta(&zone_dir)
@@ -737,13 +795,11 @@ impl DiskSession {
                     zone_dir.display()
                 )
             })?;
-        if confirm.magic != SESSION_MAGIC
-            || confirm.version != PROTOCOL_VERSION
+        if confirm.version != PROTOCOL_VERSION
             || confirm.status != STATUS_READY
             || confirm.session_gen != meta.session_gen
             || confirm.host_epoch != meta.host_epoch
-            || confirm.ctrl_slots != meta.ctrl_slots
-            || confirm.data_slots != meta.data_slots
+            || confirm.slots != meta.slots
         {
             return Err(format!(
                 "Session changed during attach in {} (expected gen={}, status=READY; got gen={}, status={})",
@@ -755,11 +811,10 @@ impl DiskSession {
         }
 
         info!(
-            "Peer attached to disk session (managed) in {} (gen={}, slots={}/{}, epoch={peer_epoch})",
+            "Peer attached to disk session (managed) in {} (gen={}, slots={}, epoch={peer_epoch})",
             zone_dir.display(),
             meta.session_gen,
-            meta.ctrl_slots,
-            meta.data_slots
+            meta.slots
         );
 
         Ok(Self {
@@ -769,8 +824,7 @@ impl DiskSession {
             host_epoch: meta.host_epoch,
             local_epoch: peer_epoch,
             hb_seq: AtomicU64::new(1),
-            ctrl_slots: meta.ctrl_slots,
-            data_slots: meta.data_slots,
+            slots: meta.slots,
         })
     }
 
@@ -788,29 +842,24 @@ impl DiskSession {
         }
     }
 
-    /// CTRL slot count negotiated for this session (Host configured / Peer inherited).
-    pub fn ctrl_slots(&self) -> usize {
-        self.ctrl_slots
+    /// Ring slot count negotiated for this session (default 16; Peer inherits from Host).
+    pub fn slots(&self) -> usize {
+        self.slots
     }
 
-    /// DATA slot count negotiated for this session (Host configured / Peer inherited).
-    pub fn data_slots(&self) -> usize {
-        self.data_slots
-    }
-
-    /// Outbound slot directory for this endpoint (`slots/h2p` for Host, `slots/p2h` for Peer).
+    /// Outbound ring directory for this endpoint (`h2p` for Host, `p2h` for Peer).
     pub fn outbound_dir(&self) -> PathBuf {
         match self.role {
-            Role::Host => disk_io::h2p_slot_dir(&self.zone_dir),
-            Role::Peer => disk_io::p2h_slot_dir(&self.zone_dir),
+            Role::Host => disk_io::h2p_dir(&self.zone_dir),
+            Role::Peer => disk_io::p2h_dir(&self.zone_dir),
         }
     }
 
-    /// Inbound slot directory for this endpoint (`slots/p2h` for Host, `slots/h2p` for Peer).
+    /// Inbound ring directory for this endpoint (`p2h` for Host, `h2p` for Peer).
     pub fn inbound_dir(&self) -> PathBuf {
         match self.role {
-            Role::Host => disk_io::p2h_slot_dir(&self.zone_dir),
-            Role::Peer => disk_io::h2p_slot_dir(&self.zone_dir),
+            Role::Host => disk_io::p2h_dir(&self.zone_dir),
+            Role::Peer => disk_io::h2p_dir(&self.zone_dir),
         }
     }
 
@@ -834,23 +883,15 @@ impl DiskSession {
         self.local_epoch
     }
 
-    /// Host-side: increment and publish the Host heartbeat (`hb_host.bin`).
+    /// Host-side: increment and publish the Host heartbeat (`hb_host.bin`) in 1 single SMB write.
     ///
-    /// Fails without writing if `session.bin` is no longer valid for this Host generation/epoch.
+    /// Host exclusively owns `session.bin` and checks session validity separately, so this hot
+    /// periodic heartbeat performs zero redundant `session.bin` reads.
     pub fn touch_host_heartbeat(&self) -> io::Result<u64> {
         if self.role != Role::Host {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "touch_host_heartbeat can only be called on a Host session",
-            ));
-        }
-        if !self.check_session_validity() {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                format!(
-                    "Refusing to touch host heartbeat: session gen={} is no longer valid",
-                    self.session_gen
-                ),
             ));
         }
         let hb_seq = self.next_hb_seq();
@@ -859,15 +900,13 @@ impl DiskSession {
             host_epoch: self.local_epoch,
             hb_seq,
         };
-        write_json_framed(&disk_io::host_heartbeat_path(&self.zone_dir), &hb)?;
+        write_host_heartbeat(&disk_io::host_heartbeat_path(&self.zone_dir), &hb)?;
         Ok(hb_seq)
     }
 
-    /// Peer-side: increment and publish the Peer heartbeat (`hb_peer.bin`) with `PEER_ONLINE`.
-    ///
-    /// Guards against straggler overwrites by verifying that `session.bin` is still valid for
-    /// this session's `(session_gen, host_epoch)` and that `hb_peer.bin` has not been superseded
-    /// by another Peer epoch on the same generation.
+    /// Peer-side: verify `session.bin` is still valid for `(session_gen, host_epoch)` (guarding
+    /// against straggler Peer overwrites across Host takeovers), then publish `hb_peer.bin` with
+    /// `PEER_ONLINE` (1 read + 1 write; zero redundant self-read of `hb_peer.bin`).
     pub fn touch_peer_heartbeat(&self) -> io::Result<u64> {
         if self.role != Role::Peer {
             return Err(io::Error::new(
@@ -884,18 +923,6 @@ impl DiskSession {
                 ),
             ));
         }
-        if let Ok(Some(current)) = Self::read_peer_heartbeat_at(&self.zone_dir)
-            && (current.session_gen != self.session_gen
-                || (current.peer_epoch != 0 && current.peer_epoch != self.local_epoch))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                format!(
-                    "Refusing to touch peer heartbeat: hb_peer.bin superseded (gen={}, epoch={})",
-                    current.session_gen, current.peer_epoch
-                ),
-            ));
-        }
         let hb_seq = self.next_hb_seq();
         let hb = PeerHeartbeat {
             session_gen: self.session_gen,
@@ -903,7 +930,7 @@ impl DiskSession {
             status: PEER_ONLINE,
             hb_seq,
         };
-        write_json_framed(&disk_io::peer_heartbeat_path(&self.zone_dir), &hb)?;
+        write_peer_heartbeat(&disk_io::peer_heartbeat_path(&self.zone_dir), &hb)?;
         Ok(hb_seq)
     }
 
@@ -919,17 +946,26 @@ impl DiskSession {
 
     /// Read `hb_host.bin` from an arbitrary `zone_dir`.
     pub fn read_host_heartbeat_at(zone_dir: &Path) -> io::Result<Option<HostHeartbeat>> {
-        read_json_framed(&disk_io::host_heartbeat_path(zone_dir))
+        disk_io::read_fixed_record_retry::<HOST_HB_RECORD_LEN, _, _>(
+            &disk_io::host_heartbeat_path(zone_dir),
+            parse_host_heartbeat,
+        )
     }
 
     /// Read `hb_peer.bin` from an arbitrary `zone_dir`.
     pub fn read_peer_heartbeat_at(zone_dir: &Path) -> io::Result<Option<PeerHeartbeat>> {
-        read_json_framed(&disk_io::peer_heartbeat_path(zone_dir))
+        disk_io::read_fixed_record_retry::<PEER_HB_RECORD_LEN, _, _>(
+            &disk_io::peer_heartbeat_path(zone_dir),
+            parse_peer_heartbeat,
+        )
     }
 
     /// Read `session.bin` from an arbitrary `zone_dir`.
     pub fn read_session_meta(zone_dir: &Path) -> io::Result<Option<SessionMeta>> {
-        read_json_framed(&disk_io::session_meta_path(zone_dir))
+        disk_io::read_fixed_record_retry::<SESSION_RECORD_LEN, _, _>(
+            &disk_io::session_meta_path(zone_dir),
+            parse_session_meta,
+        )
     }
 
     /// Host-side: mark `session.bin` as `STATUS_RESETTING` to notify attached peers to exit.
@@ -948,15 +984,13 @@ impl DiskSession {
             return Ok(());
         }
         let meta = SessionMeta {
-            magic: SESSION_MAGIC.to_string(),
             version: PROTOCOL_VERSION,
-            session_gen: self.session_gen,
             status: STATUS_RESETTING,
+            session_gen: self.session_gen,
             host_epoch: self.host_epoch,
-            ctrl_slots: self.ctrl_slots,
-            data_slots: self.data_slots,
+            slots: self.slots,
         };
-        write_json_framed(&disk_io::session_meta_path(&self.zone_dir), &meta)
+        write_session_meta(&disk_io::session_meta_path(&self.zone_dir), &meta)
     }
 
     /// Peer-side: mark `hb_peer.bin` as `PEER_STOPPING` during graceful shutdown.
@@ -986,34 +1020,30 @@ impl DiskSession {
             status: PEER_STOPPING,
             hb_seq: self.hb_seq.load(Ordering::Relaxed),
         };
-        write_json_framed(&disk_io::peer_heartbeat_path(&self.zone_dir), &hb)
+        write_peer_heartbeat(&disk_io::peer_heartbeat_path(&self.zone_dir), &hb)
     }
 
     /// Check whether `session.bin` is still valid (`STATUS_READY`) for this session's
-    /// `(session_gen, host_epoch, ctrl_slots, data_slots)`.
+    /// `(session_gen, host_epoch, slots)`.
     pub fn check_session_validity(&self) -> bool {
         match Self::read_session_meta(&self.zone_dir) {
             Ok(Some(meta)) => {
-                let valid = meta.magic == SESSION_MAGIC
-                    && meta.version == PROTOCOL_VERSION
+                let valid = meta.version == PROTOCOL_VERSION
                     && meta.session_gen == self.session_gen
                     && meta.status == STATUS_READY
                     && meta.host_epoch == self.host_epoch
-                    && meta.ctrl_slots == self.ctrl_slots
-                    && meta.data_slots == self.data_slots;
+                    && meta.slots == self.slots;
                 if !valid {
                     warn!(
-                        "Session invalid or reset detected in {}! local=(gen={}, host_epoch={}, slots={}/{}), disk=(gen={}, host_epoch={}, status={}, slots={}/{})",
+                        "Session invalid or reset detected in {}! local=(gen={}, host_epoch={}, slots={}), disk=(gen={}, host_epoch={}, status={}, slots={})",
                         self.zone_dir.display(),
                         self.session_gen,
                         self.host_epoch,
-                        self.ctrl_slots,
-                        self.data_slots,
+                        self.slots,
                         meta.session_gen,
                         meta.host_epoch,
                         meta.status,
-                        meta.ctrl_slots,
-                        meta.data_slots
+                        meta.slots
                     );
                 }
                 valid
@@ -1075,6 +1105,28 @@ mod tests {
     }
 
     #[test]
+    fn test_binary_record_sizes_and_wire_magic() {
+        let dir = TestDir::new("binary_record_layout");
+        let host = DiskSession::new_host(dir.path(), "default", "bin", Duration::ZERO).unwrap();
+
+        let ses_raw = std::fs::read(disk_io::session_meta_path(host.zone_dir())).unwrap();
+        assert_eq!(ses_raw.len(), 40);
+        assert_eq!(&ses_raw[0..8], b"DSKSES02");
+
+        let hbh_raw = std::fs::read(disk_io::host_heartbeat_path(host.zone_dir())).unwrap();
+        assert_eq!(hbh_raw.len(), 36);
+        assert_eq!(&hbh_raw[0..8], b"DSKHBH02");
+
+        let hbp_raw = std::fs::read(disk_io::peer_heartbeat_path(host.zone_dir())).unwrap();
+        assert_eq!(hbp_raw.len(), 40);
+        assert_eq!(&hbp_raw[0..8], b"DSKHBP02");
+
+        let ack_raw = std::fs::read(disk_io::ack_file_path(&host.outbound_dir())).unwrap();
+        assert_eq!(ack_raw.len(), 32);
+        assert_eq!(&ack_raw[0..8], b"DSKACK02");
+    }
+
+    #[test]
     fn test_generate_epoch_monotonic_and_nonzero() {
         let mut prev = 0u64;
         for _ in 0..16 {
@@ -1099,13 +1151,11 @@ mod tests {
         assert!(!tracker.is_alive(t0));
         assert!(!tracker.is_confirmed_live(t0));
 
-        // Zero hb_seq does not establish baseline or liveness.
         tracker.observe(1, 0, t0);
         assert_eq!(tracker.session_gen(), 1);
         assert_eq!(tracker.last_seq(), None);
         assert!(!tracker.is_alive(t0));
 
-        // First non-zero sample sets baseline but does not confirm live progression yet.
         tracker.observe(1, 10, t0);
         assert_eq!(tracker.baseline_seq(), Some(10));
         assert_eq!(tracker.last_seq(), Some(10));
@@ -1113,7 +1163,6 @@ mod tests {
         assert!(tracker.is_alive(t0));
         assert!(!tracker.is_confirmed_live(t0));
 
-        // Unchanged or regressed hb_seq must not mark progression or refresh timestamp.
         let t1 = t0 + Duration::from_secs(3);
         tracker.observe(1, 10, t1);
         tracker.observe(1, 9, t1);
@@ -1122,7 +1171,6 @@ mod tests {
         assert!(tracker.is_alive(t0 + timeout));
         assert!(!tracker.is_alive(t0 + timeout + Duration::from_millis(1)));
 
-        // Strictly higher hb_seq confirms live progression and refreshes local monotonic timestamp.
         let t2 = t0 + Duration::from_secs(2);
         tracker.observe(1, 11, t2);
         assert_eq!(tracker.last_seq(), Some(11));
@@ -1133,7 +1181,6 @@ mod tests {
         assert!(!tracker.is_alive(t2 + timeout + Duration::from_millis(1)));
         assert!(!tracker.is_confirmed_live(t2 + timeout + Duration::from_millis(1)));
 
-        // Switching session_gen resets progression until the new generation itself advances.
         let t3 = t2 + Duration::from_secs(1);
         tracker.observe(2, 1, t3);
         assert_eq!(tracker.session_gen(), 2);
@@ -1148,7 +1195,6 @@ mod tests {
         assert!(tracker.has_progressed());
         assert!(tracker.is_confirmed_live(t4));
 
-        // Explicit reset clears state while preserving timeout.
         tracker.reset();
         assert_eq!(tracker.session_gen(), 0);
         assert_eq!(tracker.last_seq(), None);
@@ -1158,33 +1204,27 @@ mod tests {
     }
 
     #[test]
-    fn test_slot_session_fresh_init_takeover_reuses_preallocated_files() {
-        let dir = TestDir::new("slot_init_takeover");
+    fn test_ring_session_fresh_init_takeover_reuses_preallocated_files() {
+        let dir = TestDir::new("ring_init_takeover");
         let host1 =
-            DiskSession::new_host_with_slots(dir.path(), "prod", "zone_slot", Duration::ZERO, 4, 6)
-                .expect("slot host init should succeed");
+            DiskSession::new_host_with_slots(dir.path(), "prod", "zone_ring", Duration::ZERO, 6)
+                .expect("ring host init should succeed");
         assert_eq!(host1.session_gen, 1);
         assert!(host1.is_host());
         assert_eq!(host1.role, Role::Host);
-        assert_eq!(host1.ctrl_slots(), 4);
-        assert_eq!(host1.data_slots(), 6);
-        assert_eq!(
-            host1.outbound_dir(),
-            disk_io::h2p_slot_dir(host1.zone_dir())
-        );
-        assert_eq!(host1.inbound_dir(), disk_io::p2h_slot_dir(host1.zone_dir()));
+        assert_eq!(host1.slots(), 6);
+        assert_eq!(host1.outbound_dir(), disk_io::h2p_dir(host1.zone_dir()));
+        assert_eq!(host1.inbound_dir(), disk_io::p2h_dir(host1.zone_dir()));
         assert!(host1.check_session_validity());
 
         let meta1 = DiskSession::read_session_meta(host1.zone_dir())
             .unwrap()
             .expect("session.bin must exist");
-        assert_eq!(meta1.magic, SESSION_MAGIC);
         assert_eq!(meta1.version, PROTOCOL_VERSION);
         assert_eq!(meta1.session_gen, 1);
         assert_eq!(meta1.status, STATUS_READY);
         assert_eq!(meta1.host_epoch, host1.local_epoch());
-        assert_eq!(meta1.ctrl_slots, 4);
-        assert_eq!(meta1.data_slots, 6);
+        assert_eq!(meta1.slots, 6);
 
         let hhb1 = host1
             .read_host_heartbeat()
@@ -1200,66 +1240,50 @@ mod tests {
         assert_eq!(phb1.status, PEER_OFFLINE);
         assert_eq!(phb1.hb_seq, 0);
 
-        // Verify fixed metadata files and pre-allocated slot ring files exist.
-        assert!(disk_io::session_meta_path(host1.zone_dir()).is_file());
-        assert!(disk_io::host_heartbeat_path(host1.zone_dir()).is_file());
-        assert!(disk_io::peer_heartbeat_path(host1.zone_dir()).is_file());
         for lane in [host1.outbound_dir(), host1.inbound_dir()] {
-            for i in 0..4 {
-                assert!(disk_io::ctrl_slot_path(&lane, i).is_file());
-            }
             for i in 0..6 {
-                assert!(disk_io::data_slot_path(&lane, i).is_file());
+                assert!(disk_io::slot_path(&lane, i).is_file());
             }
-            assert_eq!(read_ack_file(&lane, 1).unwrap(), Some((0, 0)));
+            assert_eq!(read_ack_file(&lane, 1).unwrap(), Some(0));
         }
 
-        // Peer automatically learns ctrl_slots & data_slots from session.bin (zero-config Peer).
+        // Peer automatically learns `slots` from session.bin (zero-config Peer).
         let peer1 =
-            DiskSession::attach(dir.path(), "prod", "zone_slot", 0).expect("slot peer attach");
+            DiskSession::attach(dir.path(), "prod", "zone_ring", 0).expect("ring peer attach");
         assert_eq!(peer1.session_gen, 1);
         assert!(!peer1.is_host());
-        assert_eq!(peer1.ctrl_slots(), 4);
-        assert_eq!(peer1.data_slots(), 6);
+        assert_eq!(peer1.slots(), 6);
         assert_eq!(peer1.outbound_dir(), host1.inbound_dir());
         assert_eq!(peer1.inbound_dir(), host1.outbound_dir());
         assert!(peer1.check_session_validity());
 
-        // Write sentinel payload (>4096B) into d_slot_00.bin and advance ack.bin in gen 1.
+        // Write sentinel payload (>4096B) into slot_00.bin and advance ack.bin in gen 1.
         let sentinel = vec![0x77u8; 8192];
-        let slot0 = disk_io::data_slot_path(&host1.outbound_dir(), 0);
+        let slot0 = disk_io::slot_path(&host1.outbound_dir(), 0);
         disk_io::write_in_place_writethrough(&slot0, &sentinel).unwrap();
-        write_ack_file(&host1.outbound_dir(), 1, 3, 5).unwrap();
+        write_ack_file(&host1.outbound_dir(), 1, 5).unwrap();
 
         // Takeover to gen 2 must reuse existing slot files WITHOUT truncating/deleting them,
-        // while resetting ack.bin to (gen=2, 0, 0) and invalidating old handles.
+        // while resetting ack.bin to (gen=2, 0) and invalidating old handles.
         let host2 = DiskSession::new_host_with_slots(
             dir.path(),
             "prod",
-            "zone_slot",
+            "zone_ring",
             Duration::from_millis(5),
-            4,
             6,
         )
-        .expect("slot host takeover");
+        .expect("ring host takeover");
         assert_eq!(host2.session_gen, 2);
         assert!(host2.check_session_validity());
         assert!(!host1.check_session_validity());
         assert!(!peer1.check_session_validity());
         assert_eq!(std::fs::metadata(&slot0).unwrap().len(), 8192);
-        assert_eq!(
-            read_ack_file(&host2.outbound_dir(), 2).unwrap(),
-            Some((0, 0))
-        );
-        assert_eq!(
-            read_ack_file(&host2.inbound_dir(), 2).unwrap(),
-            Some((0, 0))
-        );
+        assert_eq!(read_ack_file(&host2.outbound_dir(), 2).unwrap(), Some(0));
+        assert_eq!(read_ack_file(&host2.inbound_dir(), 2).unwrap(), Some(0));
 
-        // Stale gen attach rejected; attaching with old stale_gen succeeds on new gen.
-        let err = DiskSession::attach(dir.path(), "prod", "zone_slot", 2).unwrap_err();
+        let err = DiskSession::attach(dir.path(), "prod", "zone_ring", 2).unwrap_err();
         assert!(err.contains("stale generation 2"), "{err}");
-        let peer2 = DiskSession::attach(dir.path(), "prod", "zone_slot", 1)
+        let peer2 = DiskSession::attach(dir.path(), "prod", "zone_ring", 1)
             .expect("attach to new gen should succeed");
         assert_eq!(peer2.session_gen, 2);
         assert!(peer2.check_session_validity());
@@ -1272,7 +1296,7 @@ mod tests {
             .collect();
         assert!(
             tmps.is_empty(),
-            "Slot session must create zero .tmp files: {tmps:?}"
+            "Ring session must create zero .tmp files: {tmps:?}"
         );
     }
 
@@ -1284,34 +1308,25 @@ mod tests {
         let meta_path = disk_io::session_meta_path(&zdir);
 
         // 1. Foreign magic must be rejected without clobbering.
-        let foreign = SessionMeta {
-            magic: "FOREIGN!".to_string(),
-            version: PROTOCOL_VERSION,
-            session_gen: 1,
-            status: STATUS_READY,
-            host_epoch: 1,
-            ctrl_slots: DEFAULT_CTRL_SLOTS,
-            data_slots: DEFAULT_DATA_SLOTS,
-        };
-        write_json_framed(&meta_path, &foreign).unwrap();
+        let mut foreign = [0u8; SESSION_RECORD_LEN];
+        foreign[0..8].copy_from_slice(b"FOREIGN!");
+        disk_io::write_in_place_writethrough(&meta_path, &foreign).unwrap();
         let err = DiskSession::new_host(dir.path(), "default", "work", Duration::ZERO).unwrap_err();
-        assert!(err.contains("foreign session magic"), "{err}");
+        assert!(err.contains("invalid session.bin"), "{err}");
         assert_eq!(
-            DiskSession::read_session_meta(&zdir).unwrap().unwrap(),
+            disk_io::read_file_shared_prefix(&meta_path, SESSION_RECORD_LEN).unwrap(),
             foreign
         );
 
         // 2. Newer protocol version must be rejected without clobbering.
         let newer = SessionMeta {
-            magic: SESSION_MAGIC.to_string(),
             version: PROTOCOL_VERSION + 1,
-            session_gen: 5,
             status: STATUS_READY,
+            session_gen: 5,
             host_epoch: 2,
-            ctrl_slots: DEFAULT_CTRL_SLOTS,
-            data_slots: DEFAULT_DATA_SLOTS,
+            slots: RING_SLOTS,
         };
-        write_json_framed(&meta_path, &newer).unwrap();
+        write_session_meta(&meta_path, &newer).unwrap();
         let err = DiskSession::new_host(dir.path(), "default", "work", Duration::ZERO).unwrap_err();
         assert!(err.contains("newer protocol version"), "{err}");
         assert_eq!(
@@ -1319,18 +1334,19 @@ mod tests {
             newer
         );
 
-        // 3. Corrupt / non-framed session.bin must be rejected without clobbering.
-        disk_io::write_in_place_writethrough(&meta_path, b"not-valid-framed-meta-record").unwrap();
+        // 3. Corrupt / truncated session.bin must be rejected without clobbering.
+        let garbage = b"not-valid-binary-session-record";
+        disk_io::write_in_place_writethrough(&meta_path, garbage).unwrap();
         let err = DiskSession::new_host(dir.path(), "default", "work", Duration::ZERO).unwrap_err();
         assert!(err.contains("invalid session.bin"), "{err}");
         assert_eq!(
-            disk_io::read_file_shared_prefix(&meta_path, 28).unwrap(),
-            b"not-valid-framed-meta-record"
+            disk_io::read_file_shared_prefix(&meta_path, garbage.len()).unwrap(),
+            garbage
         );
     }
 
     #[test]
-    fn test_attach_rejects_bad_magic_version_status_and_missing_dirs() {
+    fn test_attach_rejects_bad_version_status_and_missing_dirs() {
         let dir = TestDir::new("attach_validate");
         let host = DiskSession::new_host(dir.path(), "default", "work", Duration::ZERO).unwrap();
         let meta_path = disk_io::session_meta_path(host.zone_dir());
@@ -1338,29 +1354,19 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        // Bad magic
-        let mut bad_magic = valid_meta.clone();
-        bad_magic.magic = "BADMAGIC".to_string();
-        write_json_framed(&meta_path, &bad_magic).unwrap();
-        let err = DiskSession::attach(dir.path(), "default", "work", 0).unwrap_err();
-        assert!(err.contains("magic mismatch"), "{err}");
-
-        // Bad version
-        let mut bad_ver = valid_meta.clone();
+        let mut bad_ver = valid_meta;
         bad_ver.version = PROTOCOL_VERSION + 99;
-        write_json_framed(&meta_path, &bad_ver).unwrap();
+        write_session_meta(&meta_path, &bad_ver).unwrap();
         let err = DiskSession::attach(dir.path(), "default", "work", 0).unwrap_err();
         assert!(err.contains("version mismatch"), "{err}");
 
-        // Non-READY status
-        let mut resetting = valid_meta.clone();
+        let mut resetting = valid_meta;
         resetting.status = STATUS_RESETTING;
-        write_json_framed(&meta_path, &resetting).unwrap();
+        write_session_meta(&meta_path, &resetting).unwrap();
         let err = DiskSession::attach(dir.path(), "default", "work", 0).unwrap_err();
         assert!(err.contains("not READY"), "{err}");
 
-        // Restore valid meta, then remove p2h subdir
-        write_json_framed(&meta_path, &valid_meta).unwrap();
+        write_session_meta(&meta_path, &valid_meta).unwrap();
         std::fs::remove_dir_all(host.inbound_dir()).unwrap();
         let err = DiskSession::attach(dir.path(), "default", "work", 0).unwrap_err();
         assert!(err.contains("h2p/p2h missing"), "{err}");
@@ -1375,7 +1381,6 @@ mod tests {
         let mut host_hb = HeartbeatTracker::new(timeout);
         let peer_epoch = generate_epoch();
 
-        // Observing only the initial hb_seq=1 is NOT enough (could be crashed Host leftover).
         let hb1 = DiskSession::read_host_heartbeat_at(host.zone_dir())
             .unwrap()
             .unwrap();
@@ -1385,7 +1390,6 @@ mod tests {
                 .unwrap_err();
         assert!(err.contains("not confirmed live"), "{err}");
 
-        // Wrong generation in tracker must also be rejected even if progressed.
         let mut wrong_gen_hb = HeartbeatTracker::new(timeout);
         wrong_gen_hb.observe(99, 1, t0);
         wrong_gen_hb.observe(99, 2, t0 + Duration::from_secs(1));
@@ -1401,7 +1405,6 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("not confirmed live"), "{err}");
 
-        // Host touches heartbeat -> hb_seq advances to 2 -> tracker confirms liveness.
         let seq2 = host.touch_host_heartbeat().unwrap();
         assert_eq!(seq2, 2);
         let hb2 = DiskSession::read_host_heartbeat_at(host.zone_dir())
@@ -1411,7 +1414,6 @@ mod tests {
         host_hb.observe(hb2.session_gen, hb2.hb_seq, t1);
         assert!(host_hb.is_confirmed_live(t1));
 
-        // Stale `now` beyond timeout must still be rejected.
         let expired = t1 + timeout + Duration::from_secs(1);
         let err = DiskSession::attach_managed(
             dir.path(),
@@ -1425,7 +1427,6 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("not confirmed live"), "{err}");
 
-        // Fresh `now` with confirmed progression succeeds.
         let peer =
             DiskSession::attach_managed(dir.path(), "default", "work", 0, peer_epoch, &host_hb, t1)
                 .expect("managed attach should succeed once host hb progressed");
@@ -1443,7 +1444,7 @@ mod tests {
     fn test_fast_reconnect_req_and_graceful_peer_stopping() {
         let dir = TestDir::new("fast_reconnect");
         let host1 =
-            DiskSession::new_host_with_slots(dir.path(), "prod", "zone_a", Duration::ZERO, 4, 8)
+            DiskSession::new_host_with_slots(dir.path(), "prod", "zone_a", Duration::ZERO, 8)
                 .unwrap();
         let t0 = Instant::now();
         let mut host_hb = HeartbeatTracker::new(DEFAULT_HEARTBEAT_TIMEOUT);
@@ -1455,20 +1456,19 @@ mod tests {
         let t1 = t0 + Duration::from_secs(1);
         host_hb.observe(hb.session_gen, hb.hb_seq, t1);
 
-        // 1. Peer 1 attaches cleanly (inheriting 4/8 slots) and sends a heartbeat.
+        // 1. Peer 1 attaches cleanly (inheriting 8 slots) and sends a heartbeat.
         let epoch1 = generate_epoch();
         let peer1 =
             DiskSession::attach_managed(dir.path(), "prod", "zone_a", 0, epoch1, &host_hb, t1)
                 .expect("peer1 attach should succeed");
-        assert_eq!(peer1.ctrl_slots(), 4);
-        assert_eq!(peer1.data_slots(), 8);
+        assert_eq!(peer1.slots(), 8);
         assert_eq!(peer1.touch_peer_heartbeat().unwrap(), 2);
         let snap1 = host1.read_peer_heartbeat().unwrap().unwrap();
         assert_eq!(snap1.status, PEER_ONLINE);
         assert_eq!(snap1.peer_epoch, epoch1);
         assert_eq!(snap1.hb_seq, 2);
 
-        // 2. Peer 1 hard-crashes; Peer 2 restarts immediately and must request Host reset.
+        // 2. Peer 1 hard-crashes; Peer 2 restarts immediately and requests Host reset.
         let epoch2 = generate_epoch();
         let err =
             DiskSession::attach_managed(dir.path(), "prod", "zone_a", 0, epoch2, &host_hb, t1)
@@ -1480,21 +1480,21 @@ mod tests {
         assert_eq!(req_snap.status, PEER_RECONNECT_REQ);
         assert_eq!(req_snap.peer_epoch, epoch2);
 
-        // Straggler peer1 must fail touch_peer_heartbeat because epoch2 superseded hb_peer.bin.
-        assert_eq!(
-            peer1.touch_peer_heartbeat().unwrap_err().kind(),
-            io::ErrorKind::BrokenPipe
-        );
-
         // 3. Host detects PEER_RECONNECT_REQ and takes over to gen 2 (resetting hb_peer to OFFLINE).
         let gen1 = host1.session_gen;
         let host2 =
-            DiskSession::new_host_with_slots(dir.path(), "prod", "zone_a", Duration::ZERO, 4, 8)
+            DiskSession::new_host_with_slots(dir.path(), "prod", "zone_a", Duration::ZERO, 8)
                 .unwrap();
         assert_eq!(host2.session_gen, gen1 + 1);
         let reset_snap = host2.read_peer_heartbeat().unwrap().unwrap();
         assert_eq!(reset_snap.session_gen, host2.session_gen);
         assert_eq!(reset_snap.status, PEER_OFFLINE);
+
+        // Straggler peer1 must fail touch_peer_heartbeat after Host bumped session.bin to gen 2.
+        assert_eq!(
+            peer1.touch_peer_heartbeat().unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
 
         // 4. Peer 2 observes gen 2 heartbeat progression and attaches cleanly.
         let hb = host2.read_host_heartbeat().unwrap().unwrap();
@@ -1561,10 +1561,6 @@ mod tests {
         assert!(host2.check_session_validity());
         host1.mark_resetting().unwrap();
         assert!(host2.check_session_validity());
-        assert_eq!(
-            host1.touch_host_heartbeat().unwrap_err().kind(),
-            io::ErrorKind::BrokenPipe
-        );
     }
 
     #[test]
@@ -1597,7 +1593,6 @@ mod tests {
         assert_eq!(phb_after_straggler.session_gen, 2);
         assert_eq!(phb_after_straggler.status, PEER_OFFLINE);
 
-        // Confirm host2 heartbeat liveness on gen 2.
         let hb = host2.read_host_heartbeat().unwrap().unwrap();
         let t2 = t1 + Duration::from_secs(1);
         host_hb.observe(hb.session_gen, hb.hb_seq, t2);
@@ -1606,14 +1601,14 @@ mod tests {
         let t3 = t2 + Duration::from_secs(1);
         host_hb.observe(hb.session_gen, hb.hb_seq, t3);
 
-        // Case A: simulate a straggler overwrite leaving hb_peer.bin on old gen=1.
+        // Case A: straggler overwrite leaving hb_peer.bin on old gen=1.
         let stale_hb = PeerHeartbeat {
             session_gen: 1,
             peer_epoch: epoch1,
             status: PEER_ONLINE,
             hb_seq: 9,
         };
-        write_json_framed(&disk_io::peer_heartbeat_path(host2.zone_dir()), &stale_hb).unwrap();
+        write_peer_heartbeat(&disk_io::peer_heartbeat_path(host2.zone_dir()), &stale_hb).unwrap();
 
         let epoch2 = generate_epoch();
         let err =
@@ -1625,7 +1620,7 @@ mod tests {
         assert_eq!(req.peer_epoch, epoch2);
         assert_eq!(req.status, PEER_RECONNECT_REQ);
 
-        // Case B: missing hb_peer.bin also publishes PEER_RECONNECT_REQ for gen 2 instead of deadlocking.
+        // Case B: missing hb_peer.bin also publishes PEER_RECONNECT_REQ for gen 2.
         std::fs::remove_file(disk_io::peer_heartbeat_path(host2.zone_dir())).unwrap();
         let epoch3 = generate_epoch();
         let err =
@@ -1685,19 +1680,16 @@ mod tests {
         assert_eq!(peer_light.host_epoch(), host1.host_epoch());
         assert_eq!(peer_managed.host_epoch(), host1.host_epoch());
 
-        // Wipe the zone directory and initialize a fresh Host at the same session_gen=1.
         std::fs::remove_dir_all(host1.zone_dir()).unwrap();
         let host2 = DiskSession::new_host(dir.path(), "default", "work", Duration::ZERO).unwrap();
         assert_eq!(host2.session_gen, 1);
         assert_ne!(host2.host_epoch(), host1.host_epoch());
 
-        // Old Host and both old Peers must detect invalidation via host_epoch mismatch.
         assert!(host2.check_session_validity());
         assert!(!host1.check_session_validity());
         assert!(!peer_light.check_session_validity());
         assert!(!peer_managed.check_session_validity());
 
-        // Stale peer must neither refresh heartbeat nor clobber the recreated zone's hb_peer.bin.
         assert_eq!(
             peer_managed.touch_peer_heartbeat().unwrap_err().kind(),
             io::ErrorKind::BrokenPipe
