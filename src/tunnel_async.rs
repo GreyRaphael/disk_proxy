@@ -903,8 +903,8 @@ impl TunnelAsyncEngine {
                 }
             }
 
-            let next_check_in = SESSION_VALIDITY_CHECK_INTERVAL
-                .saturating_sub(last_validity_check.elapsed());
+            let next_check_in =
+                SESSION_VALIDITY_CHECK_INTERVAL.saturating_sub(last_validity_check.elapsed());
             tokio::select! {
                 biased;
                 _ = wait_for_cancel(shutdown_rx.clone()) => break,
@@ -1740,9 +1740,14 @@ mod tests {
             }
 
             let slot_has_seq = |idx: usize, seq: u64| -> bool {
-                disk_io::read_slot_batch_bytes(&disk_io::data_slot_path(&outbound_dir, idx), 1, seq, 4096)
-                    .unwrap()
-                    .is_some()
+                disk_io::read_slot_batch_bytes(
+                    &disk_io::data_slot_path(&outbound_dir, idx),
+                    1,
+                    seq,
+                    4096,
+                )
+                .unwrap()
+                .is_some()
             };
 
             wait_until(|| slot_has_seq(0, 1) && slot_has_seq(1, 2)).await;
@@ -1755,9 +1760,14 @@ mod tests {
             // CTRL must still publish immediately while DATA is blocked on WindowFull!
             host.send_config_sync(b"ctrl-while-full".to_vec()).unwrap();
             wait_until(|| {
-                disk_io::read_slot_batch_bytes(&disk_io::ctrl_slot_path(&outbound_dir, 0), 1, 1, 4096)
-                    .unwrap()
-                    .is_some()
+                disk_io::read_slot_batch_bytes(
+                    &disk_io::ctrl_slot_path(&outbound_dir, 0),
+                    1,
+                    1,
+                    4096,
+                )
+                .unwrap()
+                .is_some()
             })
             .await;
 
@@ -1796,14 +1806,18 @@ mod tests {
                 disk_io::read_slot_batch_bytes(&disk_io::data_slot_path(&out2, 0), 1, 1, 4096)
                     .unwrap()
                     .is_some()
-                    && disk_io::read_slot_batch_bytes(&disk_io::data_slot_path(&out2, 1), 1, 2, 4096)
-                        .unwrap()
-                        .is_some()
+                    && disk_io::read_slot_batch_bytes(
+                        &disk_io::data_slot_path(&out2, 1),
+                        1,
+                        2,
+                        4096,
+                    )
+                    .unwrap()
+                    .is_some()
             })
             .await;
 
-            let peer_session2 =
-                DiskSession::attach(root2.path(), "default", "default", 0).unwrap();
+            let peer_session2 = DiskSession::attach(root2.path(), "default", "default", 0).unwrap();
             let (peer2, mut unhandled2) = TunnelAsyncEngine::new(peer_session2, cfg);
             assert_eq!(unhandled2.recv().await.unwrap().conn_id, 7);
             let mut rx7 = peer2.accept_conn(7).unwrap();
@@ -2006,7 +2020,11 @@ mod tests {
             let connect_raw = encode_batch(
                 1,
                 total_ctrl,
-                &[Frame::new(conn_id, MsgType::Connect, b"127.0.0.1:7777".as_slice())],
+                &[Frame::new(
+                    conn_id,
+                    MsgType::Connect,
+                    b"127.0.0.1:7777".as_slice(),
+                )],
             )
             .unwrap();
             disk_io::write_in_place_writethrough(
@@ -2018,7 +2036,11 @@ mod tests {
             let data_raw = encode_batch(
                 1,
                 1,
-                &[Frame::new(conn_id, MsgType::Data, b"must-not-drop".as_slice())],
+                &[Frame::new(
+                    conn_id,
+                    MsgType::Data,
+                    b"must-not-drop".as_slice(),
+                )],
             )
             .unwrap();
             disk_io::write_in_place_writethrough(&disk_io::data_slot_path(&h2p, 0), &data_raw)
@@ -2152,9 +2174,13 @@ mod tests {
             assert_eq!(received, expected);
 
             // Reverse Peer -> Host data over fixed slot ring.
-            peer.send_data(Frame::new(conn_id, MsgType::Data, b"slot-reverse-ok".to_vec()))
-                .await
-                .unwrap();
+            peer.send_data(Frame::new(
+                conn_id,
+                MsgType::Data,
+                b"slot-reverse-ok".to_vec(),
+            ))
+            .await
+            .unwrap();
             let reply = host_rx.recv().await.unwrap();
             assert_eq!(reply.payload.as_ref(), b"slot-reverse-ok");
         })

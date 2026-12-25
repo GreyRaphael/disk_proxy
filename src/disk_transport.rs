@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use crate::disk_io;
 use crate::protocol::{
-    BatchDecodeError, BatchEncodeError, FRAME_HEADER_LEN, Frame, MAX_BATCH_PAYLOAD_LEN,
-    crc32_ieee, decode_batch, encode_batch,
+    BatchDecodeError, BatchEncodeError, FRAME_HEADER_LEN, Frame, MAX_BATCH_PAYLOAD_LEN, crc32_ieee,
+    decode_batch, encode_batch,
 };
 
 /// Default CTRL ring slot count.
@@ -516,8 +516,12 @@ impl SlotBatchReader {
         let expected_seq = self.expected_ctrl_seq;
         let slot_idx = ((expected_seq - 1) as usize) % self.ctrl_slots;
         let path = disk_io::ctrl_slot_path(&self.dir, slot_idx);
-        let Some(raw) =
-            disk_io::read_slot_batch_bytes(&path, self.session_gen, expected_seq, CTRL_SLOT_PROBE_LEN)?
+        let Some(raw) = disk_io::read_slot_batch_bytes(
+            &path,
+            self.session_gen,
+            expected_seq,
+            CTRL_SLOT_PROBE_LEN,
+        )?
         else {
             self.ctrl_first_corrupt_at = None;
             self.ctrl_error_pending = false;
@@ -922,7 +926,11 @@ mod tests {
         ));
 
         // CTRL lane remains completely open while DATA window is saturated.
-        let ctrl = vec![Frame::new(1, MsgType::Close, CloseReason::Normal.to_payload())];
+        let ctrl = vec![Frame::new(
+            1,
+            MsgType::Close,
+            CloseReason::Normal.to_payload(),
+        )];
         assert_eq!(writer.write_ctrl_batch(&ctrl).unwrap(), 1);
         assert!(reader.refresh_ctrl_available().unwrap());
         assert_eq!(reader.try_read_ctrl_batch().unwrap().unwrap(), ctrl);
@@ -995,7 +1003,11 @@ mod tests {
         preallocate_slot_dir(&dir, cfg.ctrl_slots, cfg.data_slots, 3);
 
         let mut reader = SlotBatchReader::new(dir.clone(), 3, cfg);
-        let frame = vec![Frame::new(1, MsgType::Data, b"recovered-payload".as_slice())];
+        let frame = vec![Frame::new(
+            1,
+            MsgType::Data,
+            b"recovered-payload".as_slice(),
+        )];
         let valid_raw = encode_batch(3, 1, &frame).unwrap();
 
         // Simulate transient torn write (bad CRC) on slot 0: must return Ok(None) during grace.

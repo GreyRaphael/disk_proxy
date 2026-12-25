@@ -272,7 +272,9 @@ impl ZoneSupervisor {
                         );
                         return (
                             Some(session),
-                            IdlePeerEvent::NeedsReset("straggler peer heartbeat generation mismatch"),
+                            IdlePeerEvent::NeedsReset(
+                                "straggler peer heartbeat generation mismatch",
+                            ),
                         );
                     }
                     match peer_hb.status {
@@ -767,13 +769,8 @@ impl HostZoneManager {
                 engine_rx,
                 next_conn_id,
             );
-            let handle = manager.spawn_zone_handle(
-                zone,
-                session,
-                engine_tx,
-                mapping_manager,
-                proxy_manager,
-            );
+            let handle =
+                manager.spawn_zone_handle(zone, session, engine_tx, mapping_manager, proxy_manager);
             manager.zones.insert(zone.name.clone(), handle);
         }
 
@@ -869,14 +866,7 @@ impl HostZoneManager {
             let ctrl_slots = self.transport_cfg.ctrl_slots;
             let data_slots = self.transport_cfg.data_slots;
             let session = match tokio::task::spawn_blocking(move || {
-                DiskSession::new_host_with_slots(
-                    &root,
-                    &ns,
-                    &z,
-                    quiesce,
-                    ctrl_slots,
-                    data_slots,
-                )
+                DiskSession::new_host_with_slots(&root, &ns, &z, quiesce, ctrl_slots, data_slots)
             })
             .await
             {

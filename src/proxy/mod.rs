@@ -196,10 +196,7 @@ pub(crate) mod test_helpers {
         (client, server)
     }
 
-    pub(crate) async fn wait_for_empty_slots(
-        host: &TunnelAsyncEngine,
-        peer: &TunnelAsyncEngine,
-    ) {
+    pub(crate) async fn wait_for_empty_slots(host: &TunnelAsyncEngine, peer: &TunnelAsyncEngine) {
         timeout(Duration::from_secs(5), async {
             while host.conn_count() != 0 || peer.conn_count() != 0 {
                 sleep(Duration::from_millis(10)).await;

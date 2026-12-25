@@ -930,8 +930,8 @@ mod tests {
 
     #[test]
     fn test_decode_batch_header_and_integrity_errors() {
-        let valid = encode_batch(10, 5, &[Frame::new(1, MsgType::Data, b"hello".as_slice())])
-            .unwrap();
+        let valid =
+            encode_batch(10, 5, &[Frame::new(1, MsgType::Data, b"hello".as_slice())]).unwrap();
 
         // Truncated header.
         for len in [0usize, 8, BATCH_HEADER_LEN - 1] {

@@ -608,8 +608,8 @@ mod tests {
         assert!(read_slot_batch_bytes(&path, 1, 1, 4096).unwrap().is_none());
 
         // Small batch fits in single initial probe read; trailing preallocated bytes are trimmed.
-        let small = encode_batch(2, 5, &[Frame::new(1, MsgType::Data, b"small".as_slice())])
-            .unwrap();
+        let small =
+            encode_batch(2, 5, &[Frame::new(1, MsgType::Data, b"small".as_slice())]).unwrap();
         write_in_place_writethrough(&path, &small).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().len(), 4096);
 
@@ -662,7 +662,10 @@ mod tests {
 
         // Overwrite with a shorter payload (trailing bytes ignored by payload_len + CRC).
         write_framed_meta(&path, br#"{"gen":2}"#).unwrap();
-        assert_eq!(read_framed_meta_retry(&path).unwrap().unwrap(), br#"{"gen":2}"#);
+        assert_eq!(
+            read_framed_meta_retry(&path).unwrap().unwrap(),
+            br#"{"gen":2}"#
+        );
 
         // Large payload exceeding initial 4096B probe still reads completely.
         let large_meta = vec![b'x'; 10_000];

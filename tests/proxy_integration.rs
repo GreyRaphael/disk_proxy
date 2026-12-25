@@ -248,15 +248,9 @@ async fn test_static_forward_and_reverse_mappings_multi_mb_ring_wraparound() {
         corrupt_grace: Duration::from_secs(3),
     };
 
-    let host_session = DiskSession::new_host_with_slots(
-        root.path(),
-        "default",
-        "slot_wrap",
-        Duration::ZERO,
-        4,
-        4,
-    )
-    .expect("init slot host session");
+    let host_session =
+        DiskSession::new_host_with_slots(root.path(), "default", "slot_wrap", Duration::ZERO, 4, 4)
+            .expect("init slot host session");
     let zone_dir = host_session.zone_dir().to_path_buf();
     let peer_session =
         DiskSession::attach(root.path(), "default", "slot_wrap", 0).expect("attach peer session");
@@ -315,12 +309,20 @@ async fn test_static_forward_and_reverse_mappings_multi_mb_ring_wraparound() {
     let fwd_payload: Vec<u8> = (0usize..(2_560 * 1024))
         .map(|i| ((i.wrapping_mul(37) + 11) & 0xFF) as u8)
         .collect();
-    stream_echo_verify(format!("127.0.0.1:{fwd_port}").parse().unwrap(), fwd_payload).await;
+    stream_echo_verify(
+        format!("127.0.0.1:{fwd_port}").parse().unwrap(),
+        fwd_payload,
+    )
+    .await;
 
     let rev_payload: Vec<u8> = (0usize..(2_240 * 1024))
         .map(|i| ((i.wrapping_mul(19) + 73) & 0xFF) as u8)
         .collect();
-    stream_echo_verify(format!("127.0.0.1:{rev_port}").parse().unwrap(), rev_payload).await;
+    stream_echo_verify(
+        format!("127.0.0.1:{rev_port}").parse().unwrap(),
+        rev_payload,
+    )
+    .await;
 
     wait_for_empty_slots(&host_engine, &peer_engine).await;
 
@@ -437,9 +439,8 @@ async fn test_dynamic_gateways_all_protocols_both_directions_and_error_replies()
     // Host->Peer Mixed gateway
     let host_gw_listener = bind_tcp_listener("127.0.0.1:0").await.unwrap();
     let host_gw_addr = host_gw_listener.local_addr().unwrap();
-    let (host_gw_tx, host_gw_rx) = watch::channel(
-        ProxyGatewayConfig::parse(&format!("mixed://{host_gw_addr}")).unwrap(),
-    );
+    let (host_gw_tx, host_gw_rx) =
+        watch::channel(ProxyGatewayConfig::parse(&format!("mixed://{host_gw_addr}")).unwrap());
     let host_gw_task = tokio::spawn(serve_gateway_reloadable(
         host_gw_listener,
         host_gw_rx,
@@ -451,9 +452,8 @@ async fn test_dynamic_gateways_all_protocols_both_directions_and_error_replies()
     // Peer->Host Mixed gateway
     let peer_gw_listener = bind_tcp_listener("127.0.0.1:0").await.unwrap();
     let peer_gw_addr = peer_gw_listener.local_addr().unwrap();
-    let (peer_gw_tx, peer_gw_rx) = watch::channel(
-        ProxyGatewayConfig::parse(&format!("mixed://{peer_gw_addr}")).unwrap(),
-    );
+    let (peer_gw_tx, peer_gw_rx) =
+        watch::channel(ProxyGatewayConfig::parse(&format!("mixed://{peer_gw_addr}")).unwrap());
     let peer_gw_task = tokio::spawn(serve_gateway_reloadable(
         peer_gw_listener,
         peer_gw_rx,
@@ -522,9 +522,7 @@ async fn test_dynamic_gateways_all_protocols_both_directions_and_error_replies()
     // (d) HTTP CONNECT with pipelined trailing bytes via Host->Peer Mixed
     {
         let mut c = TcpStream::connect(host_gw_addr).await.unwrap();
-        let req = format!(
-            "CONNECT {echo_addr} HTTP/1.1\r\nHost: {echo_addr}\r\n\r\nearly-payload"
-        );
+        let req = format!("CONNECT {echo_addr} HTTP/1.1\r\nHost: {echo_addr}\r\n\r\nearly-payload");
         c.write_all(req.as_bytes()).await.unwrap();
         let mut resp_header = vec![0u8; "HTTP/1.1 200 Connection Established\r\n\r\n".len()];
         timeout(Duration::from_secs(5), c.read_exact(&mut resp_header))
@@ -646,7 +644,8 @@ async fn test_dynamic_gateways_all_protocols_both_directions_and_error_replies()
 async fn test_tcp_half_close_fin_ordered_after_data_preserves_delayed_response() {
     let root = TempRoot::new("half_close");
     let cfg = fast_slot_transport_cfg(8, 16);
-    let host_session = DiskSession::new_host(root.path(), "default", "fin", Duration::ZERO).unwrap();
+    let host_session =
+        DiskSession::new_host(root.path(), "default", "fin", Duration::ZERO).unwrap();
     let peer_session = DiskSession::attach(root.path(), "default", "fin", 0).unwrap();
     let (host_engine, _) = TunnelAsyncEngine::new(host_session, cfg.clone());
     let (peer_engine, peer_unhandled) = TunnelAsyncEngine::new(peer_session, cfg);
@@ -657,7 +656,9 @@ async fn test_tcp_half_close_fin_ordered_after_data_preserves_delayed_response()
     ));
 
     let req_bytes: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
-    let resp_bytes: Vec<u8> = (0..(256 * 1024)).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+    let resp_bytes: Vec<u8> = (0..(256 * 1024))
+        .map(|i| ((i * 7 + 3) % 251) as u8)
+        .collect();
     let expected_req = req_bytes.clone();
     let expected_resp = resp_bytes.clone();
 
@@ -761,12 +762,8 @@ async fn test_config_sync_end_to_end_push_and_serve_traffic() {
         peer_engine_rx.clone(),
         next_conn_id.clone(),
     );
-    let mut peer_gw_mgr = ProxyGatewayManager::empty(
-        Role::Peer,
-        "cfg".to_string(),
-        peer_engine_rx,
-        next_conn_id,
-    );
+    let mut peer_gw_mgr =
+        ProxyGatewayManager::empty(Role::Peer, "cfg".to_string(), peer_engine_rx, next_conn_id);
 
     let parsed_gateways: Vec<ProxyGatewayConfig> = decoded
         .peer_proxies
@@ -855,15 +852,9 @@ async fn test_session_takeover_reuses_preallocated_files_and_heartbeat_recovery(
     let peer_epoch = generate_epoch();
     let mut host_hb = HeartbeatTracker::new(DEFAULT_HEARTBEAT_TIMEOUT);
 
-    let host1 = DiskSession::new_host_with_slots(
-        root.path(),
-        "default",
-        "slot_rec",
-        Duration::ZERO,
-        4,
-        8,
-    )
-    .unwrap();
+    let host1 =
+        DiskSession::new_host_with_slots(root.path(), "default", "slot_rec", Duration::ZERO, 4, 8)
+            .unwrap();
     assert_eq!(host1.session_gen, 1);
     let zone_dir = host1.zone_dir().to_path_buf();
 
@@ -880,7 +871,11 @@ async fn test_session_takeover_reuses_preallocated_files_and_heartbeat_recovery(
         disk_io::p2h_slot_dir(&zone_dir).join("ack.bin"),
     ];
     for p in &tracked_files {
-        assert!(p.is_file(), "pre-allocated slot file missing: {}", p.display());
+        assert!(
+            p.is_file(),
+            "pre-allocated slot file missing: {}",
+            p.display()
+        );
     }
     #[cfg(unix)]
     let inodes_before: Vec<u64> = {
@@ -971,7 +966,11 @@ async fn test_session_takeover_reuses_preallocated_files_and_heartbeat_recovery(
     assert_eq!(host2.session_gen, 2);
 
     for p in &tracked_files {
-        assert!(p.is_file(), "slot file missing after takeover: {}", p.display());
+        assert!(
+            p.is_file(),
+            "slot file missing after takeover: {}",
+            p.display()
+        );
     }
     #[cfg(unix)]
     {
@@ -1102,9 +1101,8 @@ async fn test_concurrent_16_streams_stress_and_zero_leaked_slots() {
 
     let gw_listener = bind_tcp_listener("127.0.0.1:0").await.unwrap();
     let gw_addr = gw_listener.local_addr().unwrap();
-    let (gw_tx, gw_rx) = watch::channel(
-        ProxyGatewayConfig::parse(&format!("mixed://{gw_addr}")).unwrap(),
-    );
+    let (gw_tx, gw_rx) =
+        watch::channel(ProxyGatewayConfig::parse(&format!("mixed://{gw_addr}")).unwrap());
     let gw_task = tokio::spawn(serve_gateway_reloadable(
         gw_listener,
         gw_rx,

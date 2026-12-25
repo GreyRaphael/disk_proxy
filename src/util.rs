@@ -136,7 +136,10 @@ mod tests {
             normalize_addr("http://admin:pass@example.com:8080/path?a=1#frag"),
             "example.com:8080"
         );
-        assert_eq!(normalize_addr("http://[::1]:8080/status?ok=1"), "[::1]:8080");
+        assert_eq!(
+            normalize_addr("http://[::1]:8080/status?ok=1"),
+            "[::1]:8080"
+        );
         assert_eq!(normalize_addr("  0.0.0.0:4001  "), "0.0.0.0:4001");
     }
 

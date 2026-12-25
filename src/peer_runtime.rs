@@ -433,9 +433,7 @@ pub(crate) async fn peer_reconnect_loop(
         drop(unhandled_fut);
         drop(engine);
 
-        warn!(
-            "[Peer][zone:{zone}] Disconnected from gen={active_gen}; preparing to reconnect..."
-        );
+        warn!("[Peer][zone:{zone}] Disconnected from gen={active_gen}; preparing to reconnect...");
 
         tokio::select! {
             biased;

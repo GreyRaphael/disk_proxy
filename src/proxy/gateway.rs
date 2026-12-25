@@ -798,7 +798,10 @@ mod tests {
                 }
             }
             let req_text = String::from_utf8(req_buf).unwrap();
-            assert!(req_text.starts_with("GET /hello HTTP/1.1\r\n"), "{req_text}");
+            assert!(
+                req_text.starts_with("GET /hello HTTP/1.1\r\n"),
+                "{req_text}"
+            );
             assert!(req_text.contains("Connection: close\r\n\r\n"), "{req_text}");
             s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
                 .await
@@ -824,10 +827,8 @@ mod tests {
         // 1) HTTP CONNECT + 粘连首包
         let mut c1 = TcpStream::connect(gw_addr).await.unwrap();
         c1.write_all(
-            format!(
-                "CONNECT {target_addr} HTTP/1.1\r\nHost: {target_addr}\r\n\r\nearly-ping"
-            )
-            .as_bytes(),
+            format!("CONNECT {target_addr} HTTP/1.1\r\nHost: {target_addr}\r\n\r\nearly-ping")
+                .as_bytes(),
         )
         .await
         .unwrap();
@@ -836,7 +837,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(resp1.starts_with("HTTP/1.1 200 Connection Established\r\n\r\n"), "{resp1}");
+        assert!(
+            resp1.starts_with("HTTP/1.1 200 Connection Established\r\n\r\n"),
+            "{resp1}"
+        );
         assert!(resp1.ends_with("pong!"), "{resp1}");
         drop(c1);
 
@@ -877,10 +881,13 @@ mod tests {
             .await
             .unwrap();
         let mut off_resp = String::new();
-        timeout(Duration::from_secs(2), http_off.read_to_string(&mut off_resp))
-            .await
-            .unwrap()
-            .unwrap();
+        timeout(
+            Duration::from_secs(2),
+            http_off.read_to_string(&mut off_resp),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert!(off_resp.contains("502 Bad Gateway"), "{off_resp}");
 
         // 4) Drop cfg_tx 优雅释放监听端口

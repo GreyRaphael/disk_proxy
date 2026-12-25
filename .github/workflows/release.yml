@@ -1,0 +1,56 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*' # 当推送以 v 开头的 tag 时触发，例如 v1.0.0
+
+permissions:
+  contents: write # 必须赋予写权限，否则无法创建和上传 Release 产物
+
+jobs:
+  create-release:
+    name: Create Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/create-gh-release-action@v1
+        with:
+          # Release 页面正文取自仓库内的中文发布说明，随 tag 一起版本化。
+          body_path: .github/release-body.md
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  publish-windows:
+    name: Publish for Windows
+    needs: create-release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: taiki-e/upload-rust-binary-action@v1
+        with:
+          # 需要在 Cargo.toml 中定义的 [[bin]] 名字
+          bin: disk_proxy
+          # 最终在 Release 页面显示的文件名
+          archive: disk_proxy-windows-amd64.exe
+          target: x86_64-pc-windows-msvc
+          # 自动引用当前的 Tag 创建/追加到 Release 页面
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  publish-linux:
+    name: Publish for Linux
+    needs: create-release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: taiki-e/upload-rust-binary-action@v1
+        with:
+          bin: disk_proxy
+          archive: disk_proxy-linux-amd64
+          target: x86_64-unknown-linux-gnu
+          token: ${{ secrets.GITHUB_TOKEN }}

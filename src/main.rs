@@ -340,12 +340,7 @@ fn print_latency_table(rows: &[(&str, LatencyStats)]) {
     }
 }
 
-fn print_probe_report(
-    root: &Path,
-    iterations: usize,
-    payload_bytes: usize,
-    report: &ProbeReport,
-) {
+fn print_probe_report(root: &Path, iterations: usize, payload_bytes: usize, report: &ProbeReport) {
     println!("disk_proxy Fixed-Slot SMB/Disk Probe Report");
     println!("  root_dir      : {}", root.display());
     println!("  iterations    : {iterations}");
@@ -454,10 +449,17 @@ async fn main() {
                 };
 
             let basename = logger::peer_log_basename(&namespace, &zone);
-            let _logger =
-                logger::init_logger(&basename, &cli.log_level).expect("failed to initialize logger");
-            peer_runtime::run_peer(root, namespace, zone, transport_cfg, hb_interval, hb_timeout)
-                .await;
+            let _logger = logger::init_logger(&basename, &cli.log_level)
+                .expect("failed to initialize logger");
+            peer_runtime::run_peer(
+                root,
+                namespace,
+                zone,
+                transport_cfg,
+                hb_interval,
+                hb_timeout,
+            )
+            .await;
         }
         Command::Probe {
             root,
@@ -928,8 +930,7 @@ peer_addr = "{echo_addr}"
             let cid = Arc::new(AtomicU32::new(PEER_CONN_ID_BASE));
             let mut mm =
                 MappingManager::empty(Role::Peer, "main".to_string(), eng_rx.clone(), cid.clone());
-            let mut pm =
-                ProxyGatewayManager::empty(Role::Peer, "main".to_string(), eng_rx, cid);
+            let mut pm = ProxyGatewayManager::empty(Role::Peer, "main".to_string(), eng_rx, cid);
             peer_reconnect_loop(
                 root_p,
                 "wipe_ns".to_string(),

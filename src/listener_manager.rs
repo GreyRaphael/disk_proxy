@@ -492,6 +492,10 @@ mod tests {
 
         mgr.shutdown_all().await;
         assert_eq!(mgr.active_count(), 0);
-        assert!(bind_tcp_listener(&format!("127.0.0.1:{p_rev}")).await.is_ok());
+        assert!(
+            bind_tcp_listener(&format!("127.0.0.1:{p_rev}"))
+                .await
+                .is_ok()
+        );
     }
 }

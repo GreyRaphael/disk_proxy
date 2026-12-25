@@ -588,11 +588,16 @@ direction = "peer_to_host"
     #[test]
     fn test_rejects_invalid_root_transport_zones_and_legacy_shm_fields() {
         // Missing or empty root_dir.
-        assert!(parse_host_config("[zones.default]\nhost_proxies = [\"mixed://127.0.0.1:1080\"]").is_err());
         assert!(
-            parse_host_config("root_dir = \"   \"\n[zones.default]\nhost_proxies = [\"mixed://127.0.0.1:1080\"]")
-                .unwrap_err()
-                .contains("root_dir")
+            parse_host_config("[zones.default]\nhost_proxies = [\"mixed://127.0.0.1:1080\"]")
+                .is_err()
+        );
+        assert!(
+            parse_host_config(
+                "root_dir = \"   \"\n[zones.default]\nhost_proxies = [\"mixed://127.0.0.1:1080\"]"
+            )
+            .unwrap_err()
+            .contains("root_dir")
         );
 
         // Empty zones.
@@ -610,7 +615,11 @@ host_proxies = ["socks5://127.0.0.1:10801"]
 [zones.work]
 host_proxies = ["socks5://127.0.0.1:10802"]
 "#;
-        assert!(parse_host_config(dup_zone).unwrap_err().contains("duplicate zone"));
+        assert!(
+            parse_host_config(dup_zone)
+                .unwrap_err()
+                .contains("duplicate zone")
+        );
 
         // Rejects legacy clipboard/SHM/sandbox fields.
         let with_clipboard = r#"
@@ -642,7 +651,11 @@ host_proxies = ["mixed://127.0.0.1:10801"]
 root_dir = "/tmp/dp"
 [zones.idle]
 "#;
-        assert!(parse_host_config(empty_zone).unwrap_err().contains("zones.idle"));
+        assert!(
+            parse_host_config(empty_zone)
+                .unwrap_err()
+                .contains("zones.idle")
+        );
     }
 
     #[test]
@@ -772,8 +785,7 @@ host_proxies = ["mixed://127.0.0.1:10801"]
     #[test]
     fn test_example_toml_file_is_valid() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("disk_proxy.toml.example");
-        let (_, cfg) =
-            load_host_config_from(&path).expect("disk_proxy.toml.example must be valid");
+        let (_, cfg) = load_host_config_from(&path).expect("disk_proxy.toml.example must be valid");
         assert!(!cfg.zones.is_empty());
         assert_eq!(cfg.transport.ctrl_slots, 8);
         assert_eq!(cfg.transport.data_slots, 16);
