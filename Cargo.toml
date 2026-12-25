@@ -32,6 +32,8 @@ clap = { version = "4.6", features = ["derive"] }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    # CreateFileW requires Win32_Security because of its SECURITY_ATTRIBUTES parameter.
+    "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
 ] }
