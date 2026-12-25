@@ -163,10 +163,8 @@ pub(crate) mod test_helpers {
             batch_window: Duration::from_millis(2),
             max_batch_bytes: 512 * 1024,
             max_inflight_batches: 16,
-            max_inflight_bytes: 16 * 1024 * 1024,
             poll_interval: Duration::from_millis(5),
             idle_poll_interval: Duration::from_millis(10),
-            enable_change_notify: false,
             ..DiskTransportConfig::default()
         }
     }

@@ -10,8 +10,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::disk_session::DiskSession;
 use crate::disk_transport::{
-    BatchReader, BatchWriter, DirChangeNotifier, DiskReadError, DiskTransportConfig,
-    DiskWriteError, TransportMode,
+    DiskReadError, DiskTransportConfig, DiskWriteError, SlotBatchReader, SlotBatchWriter,
 };
 use crate::protocol::{
     BatchEncodeError, CONFIG_SYNC_CONN_ID, Frame, MAX_BATCH_PAYLOAD_LEN, MAX_FRAME_PAYLOAD_LEN,
@@ -21,15 +20,15 @@ use crate::protocol::{
 const DATA_CHANNEL_CAP: usize = 1024;
 const SLOT_CHANNEL_CAP: usize = 256;
 
-/// Global inbound dispatch backlog cap before pausing disk `d_*.bin` reads so backpressure
-/// propagates through the spool directory sliding window to the remote sender.
+/// Global inbound dispatch backlog cap before pausing DATA slot reads so backpressure
+/// propagates through the fixed-slot ACK sliding window to the remote sender.
 const DISPATCH_BACKLOG_CAP: usize = 512;
 
-/// Maximum CTRL frames packed into a single `c_*.bin` batch write.
+/// Maximum CTRL frames packed into a single CTRL slot batch write.
 const MAX_CTRL_BATCH_FRAMES: usize = 512;
-/// Maximum CTRL batch files consumed per blocking reader step.
+/// Maximum CTRL slot batches consumed per blocking reader step.
 const MAX_CTRL_READ_BATCHES: usize = 16;
-/// Minimum interval between routine `session.json` validity checks (throttling NAS metadata I/O).
+/// Minimum interval between routine `session.bin` validity checks (throttling NAS metadata I/O).
 const SESSION_VALIDITY_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 /// Hot activity window during which the reader uses `poll_interval` before relaxing to `idle_poll_interval`.
 const READER_HOT_WINDOW: Duration = Duration::from_millis(200);
@@ -192,7 +191,7 @@ struct ReaderStepResult {
     io_error: Option<io::Error>,
 }
 
-/// Tokio-driven async multiplexing engine over a unidirectional disk/SMB batch spool session.
+/// Tokio-driven async multiplexing engine over a unidirectional fixed-slot disk/SMB session.
 pub struct TunnelAsyncEngine {
     session: Arc<DiskSession>,
     tx_ctrl: mpsc::UnboundedSender<Frame>,
@@ -243,9 +242,8 @@ impl TunnelAsyncEngine {
         mpsc::UnboundedReceiver<UnhandledConn>,
         Option<mpsc::UnboundedReceiver<Vec<u8>>>,
     ) {
-        // Always align transport mode and ring slot dimensions with the negotiated session
-        // so zero-config Peers automatically match Host's `session.bin` layout.
-        transport_cfg.mode = session.mode();
+        // Always align ring slot dimensions with the negotiated session so zero-config
+        // Peers automatically match Host's `session.bin` layout.
         transport_cfg.ctrl_slots = session.ctrl_slots();
         transport_cfg.data_slots = session.data_slots();
 
@@ -527,15 +525,15 @@ impl TunnelAsyncEngine {
         shutdown_rx: watch::Receiver<bool>,
     ) {
         info!(
-            "Disk Async Writer Task started ({} gen={}, mode={}).",
+            "Disk Async Writer Task started ({} gen={}, slots={}/{}).",
             session.role,
             session.session_gen,
-            session.mode()
+            session.ctrl_slots(),
+            session.data_slots()
         );
 
         let effective_max_batch_bytes = transport_cfg.max_batch_bytes.min(MAX_BATCH_PAYLOAD_LEN);
-        let mut writer = Some(BatchWriter::new(
-            session.mode(),
+        let mut writer = Some(SlotBatchWriter::new(
             session.outbound_dir(),
             session.session_gen,
             transport_cfg.clone(),
@@ -804,7 +802,7 @@ impl TunnelAsyncEngine {
                     continue;
                 }
 
-                // Final CTRL check before publishing DATA to the spool directory.
+                // Final CTRL check before publishing DATA to the outbound slot ring.
                 if !rx_ctrl.is_empty() || carry_ctrl.is_some() {
                     continue;
                 }
@@ -943,7 +941,7 @@ impl TunnelAsyncEngine {
     }
 
     /// Signal fatal corruption to the remote endpoint respecting per-role file ownership:
-    /// Host owns `session.json` (`mark_resetting`), while Peer owns `hb_peer.json` (`mark_peer_stopping`).
+    /// Host owns `session.bin` (`mark_resetting`), while Peer owns `hb_peer.bin` (`mark_peer_stopping`).
     fn signal_fatal_session_reset(session: &DiskSession) {
         if session.is_host() {
             let _ = session.mark_resetting();
@@ -954,7 +952,7 @@ impl TunnelAsyncEngine {
 
     /// Blocking helper executed on Tokio's blocking pool for one reader poll cycle.
     fn run_reader_step(
-        reader: &mut BatchReader,
+        reader: &mut SlotBatchReader,
         session: &DiskSession,
         check_validity: bool,
         can_read_data: bool,
@@ -1158,8 +1156,8 @@ impl TunnelAsyncEngine {
         }
     }
 
-    /// Async reader task: watches inbound lane via `DirChangeNotifier` (`Spool` mode) + adaptive
-    /// polling, processes CTRL before DATA even at full backlog, and runs all disk I/O on `spawn_blocking`.
+    /// Async reader task: polls inbound pre-allocated slot files adaptively, processes CTRL
+    /// before DATA even at full backlog, and runs all disk I/O on `spawn_blocking`.
     async fn reader_loop(
         session: Arc<DiskSession>,
         transport_cfg: DiskTransportConfig,
@@ -1169,41 +1167,16 @@ impl TunnelAsyncEngine {
         shutdown: watch::Sender<bool>,
     ) {
         info!(
-            "Disk Async Reader Task started ({} gen={}, mode={}).",
+            "Disk Async Reader Task started ({} gen={}, slots={}/{}).",
             session.role,
             session.session_gen,
-            session.mode()
+            session.ctrl_slots(),
+            session.data_slots()
         );
         let shutdown_rx = shutdown.subscribe();
 
-        // Only spawn OS directory change watcher in `Spool` mode; `Slot` mode overwrites fixed
-        // files in-place and avoids directory watcher handles entirely.
-        let inbound_dir = session.inbound_dir();
-        let enable_notify =
-            session.mode() == TransportMode::Spool && transport_cfg.enable_change_notify;
-        let (dir_notifier, dir_notify) = if enable_notify {
-            let watch_dir = inbound_dir.clone();
-            let init_handle = tokio::task::spawn_blocking(move || {
-                DirChangeNotifier::start(&watch_dir, true)
-            });
-            match tokio::select! {
-                biased;
-                _ = wait_for_cancel(shutdown_rx.clone()) => return,
-                res = init_handle => res,
-            } {
-                Ok((notifier, notify)) => (Some(notifier), notify),
-                Err(err) => {
-                    error!("Reader loop: DirChangeNotifier init task panicked: {err}");
-                    return;
-                }
-            }
-        } else {
-            (None, Arc::new(tokio::sync::Notify::new()))
-        };
-
-        let mut reader = Some(BatchReader::new(
-            session.mode(),
-            inbound_dir,
+        let mut reader = Some(SlotBatchReader::new(
+            session.inbound_dir(),
             session.session_gen,
             transport_cfg.clone(),
         ));
@@ -1316,19 +1289,9 @@ impl TunnelAsyncEngine {
                 tokio::select! {
                     biased;
                     _ = wait_for_cancel(shutdown_rx.clone()) => break,
-                    _ = dir_notify.notified() => {}
                     _ = tokio::time::sleep(wait_dur) => {}
                 }
             }
-        }
-
-        // Drop the OS watcher on a blocking thread so Windows CancelIoEx/join never blocks a worker
-        // and the directory handle is closed cleanly before reader_loop exits.
-        if let Some(notifier) = dir_notifier {
-            let _ = tokio::task::spawn_blocking(move || {
-                let _notifier = notifier;
-            })
-            .await;
         }
     }
 
@@ -1426,7 +1389,6 @@ mod tests {
 
     use super::*;
     use crate::disk_io;
-    use crate::disk_transport::{BatchKind, format_batch_filename};
     use crate::protocol::{HOST_CONN_ID_BASE, PEER_CONN_ID_BASE, encode_batch};
 
     static TEST_ROOT_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1460,17 +1422,14 @@ mod tests {
 
     fn fast_test_cfg() -> DiskTransportConfig {
         DiskTransportConfig {
-            mode: TransportMode::Spool,
-            ctrl_slots: 8,
-            data_slots: 16,
-            corrupt_grace: Duration::from_secs(1),
             batch_window: Duration::from_millis(2),
             max_batch_bytes: 256 * 1024,
+            ctrl_slots: 8,
+            data_slots: 16,
             max_inflight_batches: 16,
-            max_inflight_bytes: 8 * 1024 * 1024,
             poll_interval: Duration::from_millis(5),
             idle_poll_interval: Duration::from_millis(10),
-            enable_change_notify: false,
+            corrupt_grace: Duration::from_millis(80),
         }
     }
 
@@ -1504,9 +1463,15 @@ mod tests {
 
     fn engine_pair(tag: &str, cfg: DiskTransportConfig) -> EnginePair {
         let root = TempRoot::new(tag);
-        let host_session =
-            DiskSession::new_host(root.path(), "default", "default", Duration::ZERO)
-                .expect("Host session init failed");
+        let host_session = DiskSession::new_host_with_slots(
+            root.path(),
+            "default",
+            "default",
+            Duration::ZERO,
+            cfg.ctrl_slots,
+            cfg.data_slots,
+        )
+        .expect("Host session init failed");
         let peer_session =
             DiskSession::attach(root.path(), "default", "default", 0).expect("Peer attach failed");
         let (host, host_unhandled) = TunnelAsyncEngine::new(host_session, cfg.clone());
@@ -1743,23 +1708,28 @@ mod tests {
     async fn test_sliding_window_backpressure_retains_data_and_allows_ctrl() {
         with_test_timeout(async {
             let root = TempRoot::new("window_bp");
-            let host_session =
-                DiskSession::new_host(root.path(), "default", "default", Duration::ZERO).unwrap();
-            let outbound_dir = host_session.outbound_dir();
-
             let cfg = DiskTransportConfig {
-                mode: TransportMode::Spool,
                 batch_window: Duration::from_millis(1),
                 max_batch_bytes: 64,
+                ctrl_slots: 4,
+                data_slots: 4,
                 max_inflight_batches: 2,
-                max_inflight_bytes: 1024 * 1024,
                 poll_interval: Duration::from_millis(5),
                 idle_poll_interval: Duration::from_millis(10),
-                enable_change_notify: false,
-                ..DiskTransportConfig::default()
+                corrupt_grace: Duration::from_secs(1),
             };
+            let host_session = DiskSession::new_host_with_slots(
+                root.path(),
+                "default",
+                "default",
+                Duration::ZERO,
+                cfg.ctrl_slots,
+                cfg.data_slots,
+            )
+            .unwrap();
+            let outbound_dir = host_session.outbound_dir();
 
-            // Start ONLY host engine (no peer reader yet) so DATA sliding window fills at 2 files.
+            // Start ONLY host engine (no peer reader yet) so DATA sliding window fills at 2 slots.
             let (host, _host_unhandled) = TunnelAsyncEngine::new(host_session, cfg.clone());
 
             for i in 0u32..5 {
@@ -1769,38 +1739,32 @@ mod tests {
                     .unwrap();
             }
 
-            let count_data_files = || -> usize {
-                fs::read_dir(&outbound_dir)
+            let slot_has_seq = |idx: usize, seq: u64| -> bool {
+                disk_io::read_slot_batch_bytes(&disk_io::data_slot_path(&outbound_dir, idx), 1, seq, 4096)
                     .unwrap()
-                    .filter_map(Result::ok)
-                    .filter(|e| {
-                        matches!(
-                            crate::disk_transport::parse_batch_filename(
-                                &e.file_name().to_string_lossy()
-                            ),
-                            Some((BatchKind::Data, _))
-                        )
-                    })
-                    .count()
+                    .is_some()
             };
 
-            wait_until(|| count_data_files() == 2).await;
+            wait_until(|| slot_has_seq(0, 1) && slot_has_seq(1, 2)).await;
             sleep(Duration::from_millis(30)).await;
-            assert_eq!(
-                count_data_files(),
-                2,
+            assert!(
+                !slot_has_seq(2, 3),
                 "writer must pause at max_inflight_batches=2"
             );
 
             // CTRL must still publish immediately while DATA is blocked on WindowFull!
             host.send_config_sync(b"ctrl-while-full".to_vec()).unwrap();
-            let ctrl_path = outbound_dir.join(format_batch_filename(BatchKind::Ctrl, 1));
-            wait_until(|| ctrl_path.exists()).await;
+            wait_until(|| {
+                disk_io::read_slot_batch_bytes(&disk_io::ctrl_slot_path(&outbound_dir, 0), 1, 1, 4096)
+                    .unwrap()
+                    .is_some()
+            })
+            .await;
 
             // Attach peer reader and verify the CTRL ConfigSync arrives immediately.
             let peer_session = DiskSession::attach(root.path(), "default", "default", 0).unwrap();
             let (peer, peer_unhandled, mut config_rx) =
-                TunnelAsyncEngine::new_with_config_channel(peer_session, cfg);
+                TunnelAsyncEngine::new_with_config_channel(peer_session, cfg.clone());
 
             assert_eq!(config_rx.recv().await.unwrap(), b"ctrl-while-full");
             drop(peer);
@@ -1808,21 +1772,17 @@ mod tests {
 
             // Verify zero-loss delivery of all 5 DATA frames after hitting WindowFull.
             let root2 = TempRoot::new("window_bp_zero_loss");
-            let host_session2 =
-                DiskSession::new_host(root2.path(), "default", "default", Duration::ZERO).unwrap();
+            let host_session2 = DiskSession::new_host_with_slots(
+                root2.path(),
+                "default",
+                "default",
+                Duration::ZERO,
+                cfg.ctrl_slots,
+                cfg.data_slots,
+            )
+            .unwrap();
             let out2 = host_session2.outbound_dir();
-            let cfg2 = DiskTransportConfig {
-                mode: TransportMode::Spool,
-                batch_window: Duration::from_millis(1),
-                max_batch_bytes: 64,
-                max_inflight_batches: 2,
-                max_inflight_bytes: 1024 * 1024,
-                poll_interval: Duration::from_millis(5),
-                idle_poll_interval: Duration::from_millis(10),
-                enable_change_notify: false,
-                ..DiskTransportConfig::default()
-            };
-            let (host2, _) = TunnelAsyncEngine::new(host_session2, cfg2.clone());
+            let (host2, _) = TunnelAsyncEngine::new(host_session2, cfg.clone());
             host2
                 .send_ctrl(Frame::new(7, MsgType::Connect, b"127.0.0.1:7777".to_vec()))
                 .unwrap();
@@ -1833,25 +1793,18 @@ mod tests {
                     .unwrap();
             }
             wait_until(|| {
-                fs::read_dir(&out2)
+                disk_io::read_slot_batch_bytes(&disk_io::data_slot_path(&out2, 0), 1, 1, 4096)
                     .unwrap()
-                    .filter_map(Result::ok)
-                    .filter(|e| {
-                        matches!(
-                            crate::disk_transport::parse_batch_filename(
-                                &e.file_name().to_string_lossy()
-                            ),
-                            Some((BatchKind::Data, _))
-                        )
-                    })
-                    .count()
-                    == 2
+                    .is_some()
+                    && disk_io::read_slot_batch_bytes(&disk_io::data_slot_path(&out2, 1), 1, 2, 4096)
+                        .unwrap()
+                        .is_some()
             })
             .await;
 
             let peer_session2 =
                 DiskSession::attach(root2.path(), "default", "default", 0).unwrap();
-            let (peer2, mut unhandled2) = TunnelAsyncEngine::new(peer_session2, cfg2);
+            let (peer2, mut unhandled2) = TunnelAsyncEngine::new(peer_session2, cfg);
             assert_eq!(unhandled2.recv().await.unwrap().conn_id, 7);
             let mut rx7 = peer2.accept_conn(7).unwrap();
             for i in 0u32..5 {
@@ -1885,7 +1838,7 @@ mod tests {
             assert!(old_host_unhandled.recv().await.is_none());
             assert!(old_peer_unhandled.recv().await.is_none());
 
-            // Part B: Corrupt inbound batch on Peer marks PEER_STOPPING and cancels Peer engine.
+            // Part B: Persistent corrupt inbound slot on Peer marks PEER_STOPPING and cancels Peer engine.
             let new_peer_session =
                 DiskSession::attach(root.path(), "default", "default", 0).unwrap();
             let peer_inbound_dir = new_peer_session.inbound_dir();
@@ -1895,19 +1848,18 @@ mod tests {
             let mut corrupt_h2p =
                 encode_batch(2, 1, &[Frame::new(1, MsgType::Data, b"bad".as_slice())]).unwrap();
             *corrupt_h2p.last_mut().unwrap() ^= 0xFF;
-            let bad_h2p_path = peer_inbound_dir.join(format_batch_filename(BatchKind::Data, 1));
-            disk_io::write_atomic(&bad_h2p_path, &corrupt_h2p).unwrap();
+            let bad_h2p_path = disk_io::data_slot_path(&peer_inbound_dir, 0);
+            disk_io::write_in_place_writethrough(&bad_h2p_path, &corrupt_h2p).unwrap();
 
             peer_engine.cancelled().await;
             assert!(peer_unhandled.recv().await.is_none());
-            assert!(bad_h2p_path.exists(), "corrupt h2p file must be preserved");
             let peer_hb = new_host_session
                 .read_peer_heartbeat()
                 .unwrap()
-                .expect("hb_peer.json must exist");
+                .expect("hb_peer.bin must exist");
             assert_eq!(peer_hb.status, crate::disk_session::PEER_STOPPING);
 
-            // Part C: Corrupt inbound batch on Host marks session.json STATUS_RESETTING and cancels Host.
+            // Part C: Persistent corrupt inbound slot on Host marks session.bin STATUS_RESETTING and cancels Host.
             let host_session_gen3 =
                 DiskSession::new_host(root.path(), "default", "default", Duration::ZERO).unwrap();
             assert_eq!(host_session_gen3.session_gen, 3);
@@ -1919,15 +1871,14 @@ mod tests {
             let mut corrupt_p2h =
                 encode_batch(3, 1, &[Frame::new(1, MsgType::Data, b"bad".as_slice())]).unwrap();
             *corrupt_p2h.last_mut().unwrap() ^= 0xFF;
-            let bad_p2h_path = host_inbound_gen3.join(format_batch_filename(BatchKind::Data, 1));
-            disk_io::write_atomic(&bad_p2h_path, &corrupt_p2h).unwrap();
+            let bad_p2h_path = disk_io::data_slot_path(&host_inbound_gen3, 0);
+            disk_io::write_in_place_writethrough(&bad_p2h_path, &corrupt_p2h).unwrap();
 
             host_engine.cancelled().await;
             assert!(host_unhandled.recv().await.is_none());
-            assert!(bad_p2h_path.exists(), "corrupt p2h file must be preserved");
             assert!(
                 !host_session_check.check_session_validity(),
-                "Host corrupt batch must mark session.json STATUS_RESETTING"
+                "Host corrupt batch must mark session.bin STATUS_RESETTING"
             );
         })
         .await;
@@ -2018,13 +1969,22 @@ mod tests {
     async fn test_many_queued_ctrl_batches_drain_before_data() {
         with_test_timeout(async {
             let root = TempRoot::new("many_ctrl_before_data");
-            let host_session =
-                DiskSession::new_host(root.path(), "default", "default", Duration::ZERO).unwrap();
+            // Configure 64 CTRL slots so >2 * MAX_CTRL_READ_BATCHES (40) batches can queue ahead
+            // of DATA; Peer inherits ctrl_slots=64 automatically from session.bin.
+            let total_ctrl = (MAX_CTRL_READ_BATCHES * 2 + 8) as u64;
+            let host_session = DiskSession::new_host_with_slots(
+                root.path(),
+                "default",
+                "default",
+                Duration::ZERO,
+                64,
+                16,
+            )
+            .unwrap();
             let h2p = host_session.outbound_dir();
 
-            // Pre-populate 40 (> 2 * MAX_CTRL_READ_BATCHES) CTRL batches where CONNECT is in c_40,
-            // plus d_1 carrying DATA for that same connection.
-            let total_ctrl = (MAX_CTRL_READ_BATCHES * 2 + 8) as u64;
+            // Pre-populate 40 CTRL slot batches where CONNECT is in seq 40,
+            // plus DATA slot 0 carrying DATA for that same connection.
             for seq in 1..total_ctrl {
                 let raw = encode_batch(
                     1,
@@ -2036,8 +1996,8 @@ mod tests {
                     )],
                 )
                 .unwrap();
-                disk_io::write_atomic(
-                    &h2p.join(format_batch_filename(BatchKind::Ctrl, seq)),
+                disk_io::write_in_place_writethrough(
+                    &disk_io::ctrl_slot_path(&h2p, (seq - 1) as usize),
                     &raw,
                 )
                 .unwrap();
@@ -2049,8 +2009,8 @@ mod tests {
                 &[Frame::new(conn_id, MsgType::Connect, b"127.0.0.1:7777".as_slice())],
             )
             .unwrap();
-            disk_io::write_atomic(
-                &h2p.join(format_batch_filename(BatchKind::Ctrl, total_ctrl)),
+            disk_io::write_in_place_writethrough(
+                &disk_io::ctrl_slot_path(&h2p, (total_ctrl - 1) as usize),
                 &connect_raw,
             )
             .unwrap();
@@ -2061,11 +2021,12 @@ mod tests {
                 &[Frame::new(conn_id, MsgType::Data, b"must-not-drop".as_slice())],
             )
             .unwrap();
-            disk_io::write_atomic(&h2p.join(format_batch_filename(BatchKind::Data, 1)), &data_raw)
+            disk_io::write_in_place_writethrough(&disk_io::data_slot_path(&h2p, 0), &data_raw)
                 .unwrap();
 
-            // Start Peer engine; it must drain all 40 CTRL batches before dispatching d_1 DATA.
+            // Start Peer engine; it must drain all 40 CTRL batches before dispatching DATA seq 1.
             let peer_session = DiskSession::attach(root.path(), "default", "default", 0).unwrap();
+            assert_eq!(peer_session.ctrl_slots(), 64);
             let (peer, mut unhandled, mut config_rx) =
                 TunnelAsyncEngine::new_with_config_channel(peer_session, fast_test_cfg());
 
@@ -2073,12 +2034,12 @@ mod tests {
                 let cfg_msg = config_rx.recv().await.expect("config sync msg");
                 assert_eq!(cfg_msg, format!("cfg-{seq}").into_bytes());
             }
-            let incoming = unhandled.recv().await.expect("CONNECT from c_40");
+            let incoming = unhandled.recv().await.expect("CONNECT from CTRL seq 40");
             assert_eq!(incoming.conn_id, conn_id);
             assert_eq!(incoming.target_addr, "127.0.0.1:7777");
 
             let mut rx = peer.accept_conn(conn_id).expect("accept_conn");
-            let frame = rx.recv().await.expect("DATA from d_1 must not be dropped");
+            let frame = rx.recv().await.expect("DATA seq 1 must not be dropped");
             assert_eq!(frame.msg_type, MsgType::Data);
             assert_eq!(frame.payload.as_ref(), b"must-not-drop");
         })
@@ -2091,24 +2052,17 @@ mod tests {
         peer_cfg: DiskTransportConfig,
     ) -> EnginePair {
         let root = TempRoot::new(tag);
-        let host_session = DiskSession::new_host_with_mode(
+        let host_session = DiskSession::new_host_with_slots(
             root.path(),
             "default",
             "default",
             Duration::ZERO,
-            TransportMode::Slot,
             host_cfg.ctrl_slots,
             host_cfg.data_slots,
         )
-        .expect("Slot Host session init failed");
-        let peer_session = DiskSession::attach_with_mode(
-            root.path(),
-            "default",
-            "default",
-            0,
-            TransportMode::Slot,
-        )
-        .expect("Slot Peer attach failed");
+        .expect("Host session init failed");
+        let peer_session =
+            DiskSession::attach(root.path(), "default", "default", 0).expect("Peer attach failed");
         assert_eq!(peer_session.ctrl_slots(), host_cfg.ctrl_slots);
         assert_eq!(peer_session.data_slots(), host_cfg.data_slots);
         let (host, host_unhandled) = TunnelAsyncEngine::new(host_session, host_cfg);
@@ -2122,7 +2076,6 @@ mod tests {
             // Host uses small 4-slot ring; Peer passes default (8/16) config to verify automatic
             // slot layout inheritance from session.bin!
             let host_cfg = DiskTransportConfig {
-                mode: TransportMode::Slot,
                 ctrl_slots: 4,
                 data_slots: 4,
                 batch_window: Duration::from_millis(1),
@@ -2130,11 +2083,9 @@ mod tests {
                 max_inflight_batches: 4,
                 poll_interval: Duration::from_millis(5),
                 idle_poll_interval: Duration::from_millis(10),
-                enable_change_notify: true,
                 ..DiskTransportConfig::default()
             };
             let peer_cfg = DiskTransportConfig {
-                mode: TransportMode::Slot,
                 batch_window: Duration::from_millis(1),
                 poll_interval: Duration::from_millis(5),
                 idle_poll_interval: Duration::from_millis(10),
@@ -2200,7 +2151,7 @@ mod tests {
             assert!(saw_fin);
             assert_eq!(received, expected);
 
-            // Reverse Peer -> Host data over Slot mode.
+            // Reverse Peer -> Host data over fixed slot ring.
             peer.send_data(Frame::new(conn_id, MsgType::Data, b"slot-reverse-ok".to_vec()))
                 .await
                 .unwrap();
@@ -2215,7 +2166,6 @@ mod tests {
         with_test_timeout(async {
             let root = TempRoot::new("slot_ctrl_window_bp");
             let host_cfg = DiskTransportConfig {
-                mode: TransportMode::Slot,
                 ctrl_slots: 2,
                 data_slots: 4,
                 batch_window: Duration::from_millis(1),
@@ -2223,12 +2173,11 @@ mod tests {
                 idle_poll_interval: Duration::from_millis(10),
                 ..DiskTransportConfig::default()
             };
-            let host_session = DiskSession::new_host_with_mode(
+            let host_session = DiskSession::new_host_with_slots(
                 root.path(),
                 "default",
                 "default",
                 Duration::ZERO,
-                TransportMode::Slot,
                 host_cfg.ctrl_slots,
                 host_cfg.data_slots,
             )
@@ -2251,14 +2200,7 @@ mod tests {
                 .unwrap();
 
             // Now attach Peer; ALL 6 ConfigSync messages, CONNECT, and DATA must arrive with ZERO loss!
-            let peer_session = DiskSession::attach_with_mode(
-                root.path(),
-                "default",
-                "default",
-                0,
-                TransportMode::Slot,
-            )
-            .unwrap();
+            let peer_session = DiskSession::attach(root.path(), "default", "default", 0).unwrap();
             let (peer, mut unhandled, mut config_rx) =
                 TunnelAsyncEngine::new_with_config_channel(peer_session, host_cfg);
 
@@ -2276,53 +2218,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_slot_mode_session_takeover_cancels_engines() {
-        with_test_timeout(async {
-            let cfg = DiskTransportConfig {
-                mode: TransportMode::Slot,
-                ctrl_slots: 4,
-                data_slots: 4,
-                batch_window: Duration::from_millis(2),
-                poll_interval: Duration::from_millis(5),
-                idle_poll_interval: Duration::from_millis(10),
-                ..DiskTransportConfig::default()
-            };
-            let (root, old_host, mut old_host_unhandled, old_peer, mut old_peer_unhandled) =
-                slot_engine_pair("slot_takeover_cancel", cfg.clone(), cfg);
-            let mut old_host_rx = old_host.register_conn(21);
-
-            let new_host_session = DiskSession::new_host_with_mode(
-                root.path(),
-                "default",
-                "default",
-                Duration::ZERO,
-                TransportMode::Slot,
-                4,
-                4,
-            )
-            .unwrap();
-            assert_eq!(new_host_session.session_gen, 2);
-
-            old_host.cancelled().await;
-            old_peer.cancelled().await;
-            assert_eq!(old_host.conn_count(), 0);
-            assert!(old_host_rx.recv().await.is_none());
-            assert!(old_host_unhandled.recv().await.is_none());
-            assert!(old_peer_unhandled.recv().await.is_none());
-        })
-        .await;
-    }
-
-    #[tokio::test]
     async fn test_slot_mode_torn_ctrl_holds_data_until_ctrl_completes() {
         with_test_timeout(async {
             let root = TempRoot::new("slot_torn_ctrl_order");
-            let host_session = DiskSession::new_host_with_mode(
+            let host_session = DiskSession::new_host_with_slots(
                 root.path(),
                 "default",
                 "default",
                 Duration::ZERO,
-                TransportMode::Slot,
                 4,
                 4,
             )
@@ -2361,7 +2264,6 @@ mod tests {
                 .unwrap();
 
             let cfg = DiskTransportConfig {
-                mode: TransportMode::Slot,
                 ctrl_slots: 4,
                 data_slots: 4,
                 corrupt_grace: Duration::from_secs(1),
@@ -2370,14 +2272,7 @@ mod tests {
                 idle_poll_interval: Duration::from_millis(50),
                 ..DiskTransportConfig::default()
             };
-            let peer_session = DiskSession::attach_with_mode(
-                root.path(),
-                "default",
-                "default",
-                0,
-                TransportMode::Slot,
-            )
-            .unwrap();
+            let peer_session = DiskSession::attach(root.path(), "default", "default", 0).unwrap();
             let (peer, mut peer_unhandled) = TunnelAsyncEngine::new(peer_session, cfg);
 
             // Give reader several poll cycles while CTRL is torn: DATA must NOT be consumed or dropped.

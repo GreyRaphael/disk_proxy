@@ -9,7 +9,7 @@ use disk_proxy_lib::config::{HostConfig, ZoneConfig, parse_host_config};
 use disk_proxy_lib::disk_session::{
     DiskSession, HeartbeatTracker, PEER_ONLINE, PEER_RECONNECT_REQ, PEER_STOPPING,
 };
-use disk_proxy_lib::disk_transport::{DiskTransportConfig, TransportMode};
+use disk_proxy_lib::disk_transport::DiskTransportConfig;
 use disk_proxy_lib::listener_manager::{MappingManager, ProxyGatewayManager};
 use disk_proxy_lib::protocol::{HOST_CONN_ID_BASE, Role};
 use disk_proxy_lib::proxy::{
@@ -345,7 +345,6 @@ impl ZoneSupervisor {
                         &self.namespace,
                         &self.zone_name,
                         self.takeover_quiesce,
-                        self.transport_cfg.mode,
                         self.transport_cfg.ctrl_slots,
                         self.transport_cfg.data_slots,
                         &mut self.stop_rx,
@@ -552,7 +551,6 @@ impl ZoneSupervisor {
                 &self.namespace,
                 &self.zone_name,
                 self.takeover_quiesce,
-                self.transport_cfg.mode,
                 self.transport_cfg.ctrl_slots,
                 self.transport_cfg.data_slots,
                 &mut self.stop_rx,
@@ -566,13 +564,11 @@ impl ZoneSupervisor {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn reset_host_session(
     root_dir: &Path,
     namespace: &str,
     zone_name: &str,
     takeover_quiesce: Duration,
-    mode: TransportMode,
     ctrl_slots: usize,
     data_slots: usize,
     stop_rx: &mut watch::Receiver<bool>,
@@ -585,12 +581,11 @@ async fn reset_host_session(
         let ns = namespace.to_string();
         let z = zone_name.to_string();
         let handle = tokio::task::spawn_blocking(move || {
-            DiskSession::new_host_with_mode(
+            DiskSession::new_host_with_slots(
                 &root,
                 &ns,
                 &z,
                 takeover_quiesce,
-                mode,
                 ctrl_slots,
                 data_slots,
             )
@@ -603,8 +598,7 @@ async fn reset_host_session(
         match res {
             Ok(Ok(session)) => {
                 info!(
-                    "[Host][zone:{zone_name}] Disk session reset ready (mode={}, gen={}); waiting for Peer",
-                    session.mode(),
+                    "[Host][zone:{zone_name}] Disk session reset ready (gen={}); waiting for Peer",
                     session.session_gen
                 );
                 return Some(session);
@@ -703,7 +697,6 @@ impl HostZoneManager {
         }
 
         let takeover_quiesce = config.transport.takeover_quiesce();
-        let mode = config.transport.mode;
         let ctrl_slots = config.transport.ctrl_slots;
         let data_slots = config.transport.data_slots;
         let mut sessions = Vec::with_capacity(bound_zones.len());
@@ -712,12 +705,11 @@ impl HostZoneManager {
             let ns = config.namespace.clone();
             let z = zone.name.clone();
             let session = tokio::task::spawn_blocking(move || {
-                DiskSession::new_host_with_mode(
+                DiskSession::new_host_with_slots(
                     &root,
                     &ns,
                     &z,
                     takeover_quiesce,
-                    mode,
                     ctrl_slots,
                     data_slots,
                 )
@@ -874,16 +866,14 @@ impl HostZoneManager {
             let ns = self.namespace.clone();
             let z = new_zone.name.clone();
             let quiesce = self.takeover_quiesce;
-            let mode = self.transport_cfg.mode;
             let ctrl_slots = self.transport_cfg.ctrl_slots;
             let data_slots = self.transport_cfg.data_slots;
             let session = match tokio::task::spawn_blocking(move || {
-                DiskSession::new_host_with_mode(
+                DiskSession::new_host_with_slots(
                     &root,
                     &ns,
                     &z,
                     quiesce,
-                    mode,
                     ctrl_slots,
                     data_slots,
                 )
@@ -958,10 +948,9 @@ pub(crate) async fn run_host(
     initial_config: HostConfig,
 ) {
     info!(
-        "Loaded Host config (root={}, namespace={}, mode={}, ctrl_slots={}, data_slots={}), {} zone(s): {:?}",
+        "Loaded Host config (root={}, namespace={}, ctrl_slots={}, data_slots={}), {} zone(s): {:?}",
         initial_config.root_dir.display(),
         initial_config.namespace,
-        initial_config.transport.mode,
         initial_config.transport.ctrl_slots,
         initial_config.transport.data_slots,
         initial_config.zones.len(),
@@ -1051,17 +1040,15 @@ pub(crate) async fn run_host(
                                 .layout_fields_differ(&initial_config.transport)
                             {
                                 warn!(
-                                    "[Host] Detected change in transport layout (mode={}, ctrl_slots={}, data_slots={}); restart Host to apply (active: mode={}, ctrl_slots={}, data_slots={})",
-                                    new_config.transport.mode,
+                                    "[Host] Detected change in slot layout (ctrl_slots={}, data_slots={}); restart Host to apply (active: ctrl_slots={}, data_slots={})",
                                     new_config.transport.ctrl_slots,
                                     new_config.transport.data_slots,
-                                    initial_config.transport.mode,
                                     initial_config.transport.ctrl_slots,
                                     initial_config.transport.data_slots,
                                 );
                             } else {
                                 info!(
-                                    "[Host] Transport layout (mode/ctrl_slots/data_slots) restored to startup values"
+                                    "[Host] Slot layout (ctrl_slots/data_slots) restored to startup values"
                                 );
                             }
                         } else if new_config.transport != last_config.transport {

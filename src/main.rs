@@ -5,49 +5,22 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 use disk_proxy_lib::config::{TransportTuningConfig, load_host_config_from};
 use disk_proxy_lib::disk_io;
 use disk_proxy_lib::disk_session::{DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_HEARTBEAT_TIMEOUT};
-use disk_proxy_lib::disk_transport::{DirChangeNotifier, DiskTransportConfig, TransportMode};
+use disk_proxy_lib::disk_transport::DiskTransportConfig;
 use disk_proxy_lib::logger;
 use disk_proxy_lib::protocol::{
     DEFAULT_NAMESPACE, DEFAULT_ZONE_NAME, normalize_namespace, normalize_zone_name,
 };
 use log::error;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum CliTransportMode {
-    /// Fixed pre-allocated SMB slot ring (default, low-latency, zero runtime create/rename/delete)
-    Slot,
-    /// Atomic batch-file spool (fallback for WebDAV / object-storage mounts)
-    Spool,
-}
-
-impl From<CliTransportMode> for TransportMode {
-    fn from(value: CliTransportMode) -> Self {
-        match value {
-            CliTransportMode::Slot => TransportMode::Slot,
-            CliTransportMode::Spool => TransportMode::Spool,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum ProbeMode {
-    /// Benchmark fixed pre-allocated SMB slot ring I/O only
-    Slot,
-    /// Benchmark atomic batch-file spool I/O only
-    Spool,
-    /// Benchmark both modes side by side and print a recommendation
-    Both,
-}
-
 #[derive(Parser, Debug)]
 #[command(
     name = "disk_proxy",
     version,
-    about = "TCP-over-Disk / Windows SMB Dual-Node NAS Multi-Zone Proxy"
+    about = "TCP-over-Disk / Windows SMB Dual-Node NAS Multi-Zone Proxy (Fixed-Slot Ring)"
 )]
 struct Cli {
     /// Console log level (trace, debug, info, warn, error, off)
@@ -80,10 +53,6 @@ enum Command {
         #[arg(long = "namespace", default_value = DEFAULT_NAMESPACE)]
         namespace: String,
 
-        /// Transport layout mode (must match Host's `[transport].mode`)
-        #[arg(long = "mode", value_enum, default_value_t = CliTransportMode::Slot)]
-        mode: CliTransportMode,
-
         /// Override active polling interval in milliseconds
         #[arg(long = "poll-ms", value_name = "N")]
         poll_ms: Option<u64>,
@@ -95,20 +64,12 @@ enum Command {
         /// Override Host heartbeat timeout in milliseconds
         #[arg(long = "heartbeat-timeout-ms", value_name = "N")]
         heartbeat_timeout_ms: Option<u64>,
-
-        /// Disable OS directory change notifications (spool mode only) and use polling only
-        #[arg(long = "no-change-notify", default_value_t = false)]
-        no_change_notify: bool,
     },
-    /// Benchmark SMB / disk share latency and print recommended tuning parameters
+    /// Benchmark pre-allocated fixed-slot SMB/disk latency and print recommended tuning parameters
     Probe {
         /// Shared disk / SMB UNC root directory to benchmark
         #[arg(long = "root", value_name = "DIR")]
         root: PathBuf,
-
-        /// Benchmark mode: slot, spool, or both
-        #[arg(long = "mode", value_enum, default_value_t = ProbeMode::Both)]
-        mode: ProbeMode,
 
         /// Number of benchmark iterations
         #[arg(long = "iterations", value_name = "N", default_value_t = 20)]
@@ -144,14 +105,11 @@ fn resolve_host_config_path(custom_path: Option<&Path>) -> Result<PathBuf, Strin
 
 /// Build validated Peer transport and heartbeat durations from CLI overrides.
 fn build_peer_settings(
-    mode: TransportMode,
     poll_ms: Option<u64>,
     batch_window_ms: Option<u64>,
     heartbeat_timeout_ms: Option<u64>,
-    no_change_notify: bool,
 ) -> Result<(DiskTransportConfig, Duration, Duration), String> {
     let mut cfg = TransportTuningConfig::default().to_transport_config();
-    cfg.mode = mode;
     if let Some(ms) = poll_ms {
         cfg.poll_interval = Duration::from_millis(ms);
         if cfg.idle_poll_interval < cfg.poll_interval {
@@ -160,9 +118,6 @@ fn build_peer_settings(
     }
     if let Some(ms) = batch_window_ms {
         cfg.batch_window = Duration::from_millis(ms);
-    }
-    if no_change_notify {
-        cfg.enable_change_notify = false;
     }
     cfg.validate()?;
 
@@ -219,7 +174,7 @@ impl Drop for ProbeDirGuard {
 }
 
 #[derive(Debug)]
-struct SlotProbeReport {
+struct ProbeReport {
     slot_write: LatencyStats,
     slot_read: LatencyStats,
     ack_write: LatencyStats,
@@ -230,47 +185,40 @@ struct SlotProbeReport {
     recommended_idle_poll_interval_ms: u64,
 }
 
-#[derive(Debug)]
-struct SpoolProbeReport {
-    write_atomic: LatencyStats,
-    read_dir: LatencyStats,
-    read_file: LatencyStats,
-    remove_file: LatencyStats,
-    cycle: LatencyStats,
-    change_notify_active: bool,
-    recommended_batch_window_ms: u64,
-    recommended_poll_interval_ms: u64,
-    recommended_idle_poll_interval_ms: u64,
-}
-
-#[derive(Debug)]
-struct ProbeReport {
-    slot: Option<SlotProbeReport>,
-    spool: Option<SpoolProbeReport>,
-    recommended_mode: TransportMode,
-    recommended_batch_window_ms: u64,
-    recommended_poll_interval_ms: u64,
-    recommended_idle_poll_interval_ms: u64,
-    recommended_enable_change_notify: bool,
-}
-
-fn execute_slot_probe(
-    probe_dir: &Path,
+fn execute_probe(
+    root: &Path,
     iterations: usize,
     payload_bytes: usize,
-) -> Result<SlotProbeReport, String> {
-    let slot_dir = probe_dir.join("slot");
-    fs::create_dir_all(&slot_dir).map_err(|e| {
+) -> Result<ProbeReport, String> {
+    if iterations == 0 {
+        return Err("--iterations must be >= 1".to_string());
+    }
+    if payload_bytes == 0 {
+        return Err("--payload-bytes must be >= 1".to_string());
+    }
+    if root.as_os_str().is_empty() {
+        return Err("--root must not be empty".to_string());
+    }
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let probe_dir = root.join(format!(".disk_proxy_probe_{}_{nonce}", std::process::id()));
+    fs::create_dir_all(&probe_dir).map_err(|e| {
         format!(
-            "failed to create slot probe directory '{}': {e}",
-            slot_dir.display()
+            "failed to create probe directory '{}': {e}",
+            probe_dir.display()
         )
     })?;
+    let guard = ProbeDirGuard {
+        path: probe_dir.clone(),
+    };
 
-    // Pre-create exactly 2 fixed files before the measurement loop: ZERO create/rename/delete
-    // or read_dir during timed iterations.
-    let slot_path = slot_dir.join("probe_slot.bin");
-    let ack_path = slot_dir.join("probe_ack.bin");
+    // Pre-allocate exactly 2 fixed files before the timed loop: ZERO create/rename/delete
+    // or read_dir during benchmark iterations.
+    let slot_path = probe_dir.join("probe_slot.bin");
+    let ack_path = probe_dir.join("probe_ack.bin");
     disk_io::ensure_preallocated_file(&slot_path, payload_bytes.max(4096)).map_err(|e| {
         format!(
             "failed to preallocate slot probe file '{}': {e}",
@@ -342,6 +290,13 @@ fn execute_slot_probe(
         cycle_samples.push(slot_w + slot_r);
     }
 
+    fs::remove_dir_all(&guard.path).map_err(|e| {
+        format!(
+            "failed to clean up probe directory '{}': {e}",
+            guard.path.display()
+        )
+    })?;
+
     let slot_write = compute_latency_stats(&slot_write_samples);
     let slot_read = compute_latency_stats(&slot_read_samples);
     let ack_write = compute_latency_stats(&ack_write_samples);
@@ -356,7 +311,7 @@ fn execute_slot_probe(
     let recommended_idle_poll_interval_ms =
         (recommended_poll_interval_ms.saturating_mul(4)).clamp(40, 250);
 
-    Ok(SlotProbeReport {
+    Ok(ProbeReport {
         slot_write,
         slot_read,
         ack_write,
@@ -365,218 +320,6 @@ fn execute_slot_probe(
         recommended_batch_window_ms,
         recommended_poll_interval_ms,
         recommended_idle_poll_interval_ms,
-    })
-}
-
-fn execute_spool_probe(
-    probe_dir: &Path,
-    iterations: usize,
-    payload_bytes: usize,
-) -> Result<SpoolProbeReport, String> {
-    let spool_dir = probe_dir.join("spool");
-    fs::create_dir_all(&spool_dir).map_err(|e| {
-        format!(
-            "failed to create spool probe directory '{}': {e}",
-            spool_dir.display()
-        )
-    })?;
-
-    let (notifier, _notify) = DirChangeNotifier::start(&spool_dir, true);
-    let change_notify_active = notifier.is_active();
-
-    let payload: Vec<u8> = (0..payload_bytes).map(|i| (i % 251) as u8).collect();
-    let mut write_samples = Vec::with_capacity(iterations);
-    let mut readdir_samples = Vec::with_capacity(iterations);
-    let mut read_samples = Vec::with_capacity(iterations);
-    let mut remove_samples = Vec::with_capacity(iterations);
-    let mut cycle_samples = Vec::with_capacity(iterations);
-
-    for i in 0..iterations {
-        let file_name = format!("probe_{i:06}.bin");
-        let file_path = spool_dir.join(&file_name);
-
-        let t0 = Instant::now();
-        disk_io::write_atomic(&file_path, &payload)
-            .map_err(|e| format!("spool iteration {i}: write_atomic failed: {e}"))?;
-        let w_dur = t0.elapsed();
-        write_samples.push(w_dur);
-
-        let t1 = Instant::now();
-        let mut found = false;
-        let entries = fs::read_dir(&spool_dir)
-            .map_err(|e| format!("spool iteration {i}: read_dir failed: {e}"))?;
-        for entry in entries {
-            let entry =
-                entry.map_err(|e| format!("spool iteration {i}: read_dir entry error: {e}"))?;
-            if entry.file_name().to_str() == Some(file_name.as_str()) {
-                found = true;
-            }
-        }
-        let rd_dur = t1.elapsed();
-        readdir_samples.push(rd_dur);
-        if !found {
-            return Err(format!(
-                "spool iteration {i}: probe file '{file_name}' missing from read_dir listing"
-            ));
-        }
-
-        let t2 = Instant::now();
-        let got = disk_io::read_file_retry(&file_path)
-            .map_err(|e| format!("spool iteration {i}: read_file_retry failed: {e}"))?;
-        let r_dur = t2.elapsed();
-        read_samples.push(r_dur);
-        if got != payload {
-            return Err(format!(
-                "spool iteration {i}: read payload mismatch ({}B vs {}B)",
-                got.len(),
-                payload.len()
-            ));
-        }
-
-        let t3 = Instant::now();
-        disk_io::remove_file_ignore_not_found(&file_path)
-            .map_err(|e| format!("spool iteration {i}: remove_file failed: {e}"))?;
-        let rm_dur = t3.elapsed();
-        remove_samples.push(rm_dur);
-
-        cycle_samples.push(w_dur + rd_dur + r_dur + rm_dur);
-    }
-
-    // Release notifier handle before removing probe_dir (important on Windows).
-    {
-        let _drop_notifier = notifier;
-    }
-
-    let write_atomic = compute_latency_stats(&write_samples);
-    let read_dir = compute_latency_stats(&readdir_samples);
-    let read_file = compute_latency_stats(&read_samples);
-    let remove_file = compute_latency_stats(&remove_samples);
-    let cycle = compute_latency_stats(&cycle_samples);
-
-    let write_p95_ms = (write_atomic.p95.as_secs_f64() * 1000.0).ceil() as u64;
-    let readdir_p95_ms = (read_dir.p95.as_secs_f64() * 1000.0).ceil() as u64;
-
-    let recommended_batch_window_ms = ((write_p95_ms.saturating_mul(3)).div_ceil(2)).clamp(10, 200);
-    let recommended_poll_interval_ms = (readdir_p95_ms.saturating_mul(2)).clamp(15, 250);
-    let recommended_idle_poll_interval_ms =
-        (recommended_poll_interval_ms.saturating_mul(3)).clamp(50, 500);
-
-    Ok(SpoolProbeReport {
-        write_atomic,
-        read_dir,
-        read_file,
-        remove_file,
-        cycle,
-        change_notify_active,
-        recommended_batch_window_ms,
-        recommended_poll_interval_ms,
-        recommended_idle_poll_interval_ms,
-    })
-}
-
-fn execute_probe(
-    root: &Path,
-    mode: ProbeMode,
-    iterations: usize,
-    payload_bytes: usize,
-) -> Result<ProbeReport, String> {
-    if iterations == 0 {
-        return Err("--iterations must be >= 1".to_string());
-    }
-    if payload_bytes == 0 {
-        return Err("--payload-bytes must be >= 1".to_string());
-    }
-    if root.as_os_str().is_empty() {
-        return Err("--root must not be empty".to_string());
-    }
-
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let probe_dir = root.join(format!(".disk_proxy_probe_{}_{nonce}", std::process::id()));
-    fs::create_dir_all(&probe_dir).map_err(|e| {
-        format!(
-            "failed to create probe directory '{}': {e}",
-            probe_dir.display()
-        )
-    })?;
-    let guard = ProbeDirGuard {
-        path: probe_dir.clone(),
-    };
-
-    let slot = match mode {
-        ProbeMode::Slot | ProbeMode::Both => {
-            Some(execute_slot_probe(&probe_dir, iterations, payload_bytes)?)
-        }
-        ProbeMode::Spool => None,
-    };
-
-    let spool = match mode {
-        ProbeMode::Spool | ProbeMode::Both => {
-            Some(execute_spool_probe(&probe_dir, iterations, payload_bytes)?)
-        }
-        ProbeMode::Slot => None,
-    };
-
-    fs::remove_dir_all(&guard.path).map_err(|e| {
-        format!(
-            "failed to clean up probe directory '{}': {e}",
-            guard.path.display()
-        )
-    })?;
-
-    let (
-        recommended_mode,
-        recommended_batch_window_ms,
-        recommended_poll_interval_ms,
-        recommended_idle_poll_interval_ms,
-        recommended_enable_change_notify,
-    ) = match (&slot, &spool) {
-        (Some(sl), Some(sp)) => {
-            if sl.cycle.p95 <= sp.cycle.p95 || sl.cycle.avg <= sp.cycle.avg {
-                (
-                    TransportMode::Slot,
-                    sl.recommended_batch_window_ms,
-                    sl.recommended_poll_interval_ms,
-                    sl.recommended_idle_poll_interval_ms,
-                    false,
-                )
-            } else {
-                (
-                    TransportMode::Spool,
-                    sp.recommended_batch_window_ms,
-                    sp.recommended_poll_interval_ms,
-                    sp.recommended_idle_poll_interval_ms,
-                    sp.change_notify_active,
-                )
-            }
-        }
-        (Some(sl), None) => (
-            TransportMode::Slot,
-            sl.recommended_batch_window_ms,
-            sl.recommended_poll_interval_ms,
-            sl.recommended_idle_poll_interval_ms,
-            false,
-        ),
-        (None, Some(sp)) => (
-            TransportMode::Spool,
-            sp.recommended_batch_window_ms,
-            sp.recommended_poll_interval_ms,
-            sp.recommended_idle_poll_interval_ms,
-            sp.change_notify_active,
-        ),
-        (None, None) => unreachable!(),
-    };
-
-    Ok(ProbeReport {
-        slot,
-        spool,
-        recommended_mode,
-        recommended_batch_window_ms,
-        recommended_poll_interval_ms,
-        recommended_idle_poll_interval_ms,
-        recommended_enable_change_notify,
     })
 }
 
@@ -599,89 +342,30 @@ fn print_latency_table(rows: &[(&str, LatencyStats)]) {
 
 fn print_probe_report(
     root: &Path,
-    mode: ProbeMode,
     iterations: usize,
     payload_bytes: usize,
     report: &ProbeReport,
 ) {
-    let mode_label = match mode {
-        ProbeMode::Slot => "slot",
-        ProbeMode::Spool => "spool",
-        ProbeMode::Both => "both (slot vs spool)",
-    };
-    println!("disk_proxy SMB/Disk Probe Report");
+    println!("disk_proxy Fixed-Slot SMB/Disk Probe Report");
     println!("  root_dir      : {}", root.display());
-    println!("  probe_mode    : {mode_label}");
     println!("  iterations    : {iterations}");
     println!("  payload_bytes : {payload_bytes} B");
-
-    if let Some(slot) = &report.slot {
-        println!();
-        println!(
-            "[Slot Mode] Fixed pre-allocated files (probe_slot.bin + probe_ack.bin, zero create/rename/delete):"
-        );
-        print_latency_table(&[
-            ("slot_write (WT)", slot.slot_write),
-            ("slot_read (shared)", slot.slot_read),
-            ("ack_write (40B WT)", slot.ack_write),
-            ("ack_read (40B shared)", slot.ack_read),
-            ("slot_cycle (w+r)", slot.cycle),
-        ]);
-    }
-
-    if let Some(spool) = &report.spool {
-        println!();
-        println!(
-            "[Spool Mode] Atomic create/rename/read_dir/read/remove (change_notify: {}):",
-            if spool.change_notify_active {
-                "active (OS ReadDirectoryChangesW)"
-            } else {
-                "inactive (polling fallback)"
-            }
-        );
-        print_latency_table(&[
-            ("write_atomic", spool.write_atomic),
-            ("read_dir", spool.read_dir),
-            ("read_file_retry", spool.read_file),
-            ("remove_file", spool.remove_file),
-            ("spool_cycle (total)", spool.cycle),
-        ]);
-    }
-
-    if let (Some(slot), Some(spool)) = (&report.slot, &report.spool) {
-        let slot_avg_ms = slot.cycle.avg.as_secs_f64() * 1000.0;
-        let spool_avg_ms = spool.cycle.avg.as_secs_f64() * 1000.0;
-        let speedup = if slot_avg_ms > 0.0 {
-            spool_avg_ms / slot_avg_ms
-        } else {
-            1.0
-        };
-        println!();
-        println!("Side-by-Side Comparison:");
-        println!(
-            "  slot  cycle : avg {:>9}, p95 {:>9} (zero metadata mutations)",
-            format_ms(slot.cycle.avg),
-            format_ms(slot.cycle.p95)
-        );
-        println!(
-            "  spool cycle : avg {:>9}, p95 {:>9} (create+rename+read_dir+remove)",
-            format_ms(spool.cycle.avg),
-            format_ms(spool.cycle.p95)
-        );
-        println!(
-            "  ratio       : slot is {:.2}x vs spool -> recommend mode = \"{}\"",
-            speedup, report.recommended_mode
-        );
-    }
-
+    println!();
+    println!(
+        "Pre-allocated Fixed-Slot I/O (probe_slot.bin + probe_ack.bin, zero create/rename/delete):"
+    );
+    print_latency_table(&[
+        ("slot_write (WT)", report.slot_write),
+        ("slot_read (shared)", report.slot_read),
+        ("ack_write (40B WT)", report.ack_write),
+        ("ack_read (40B shared)", report.ack_read),
+        ("slot_cycle (w+r)", report.cycle),
+    ]);
     println!();
     println!("Recommended [transport] settings:");
-    println!("  mode                  = \"{}\"", report.recommended_mode);
-    if report.recommended_mode == TransportMode::Slot {
-        println!("  ctrl_slots            = 8");
-        println!("  data_slots            = 16");
-        println!("  corrupt_grace_ms      = 3000");
-    }
+    println!("  ctrl_slots            = 8");
+    println!("  data_slots            = 16");
+    println!("  corrupt_grace_ms      = 3000");
     println!(
         "  batch_window_ms       = {}",
         report.recommended_batch_window_ms
@@ -694,12 +378,6 @@ fn print_probe_report(
         "  idle_poll_interval_ms = {}",
         report.recommended_idle_poll_interval_ms
     );
-    if report.recommended_mode == TransportMode::Spool {
-        println!(
-            "  enable_change_notify  = {}",
-            report.recommended_enable_change_notify
-        );
-    }
 }
 
 #[tokio::main]
@@ -738,11 +416,9 @@ async fn main() {
             zone,
             root,
             namespace,
-            mode,
             poll_ms,
             batch_window_ms,
             heartbeat_timeout_ms,
-            no_change_notify,
         } => {
             let namespace = match normalize_namespace(&namespace) {
                 Ok(ns) => ns,
@@ -765,22 +441,17 @@ async fn main() {
                 );
                 exit_with_error("--root must not be empty");
             }
-            let (transport_cfg, hb_interval, hb_timeout) = match build_peer_settings(
-                mode.into(),
-                poll_ms,
-                batch_window_ms,
-                heartbeat_timeout_ms,
-                no_change_notify,
-            ) {
-                Ok(settings) => settings,
-                Err(e) => {
-                    let _logger = logger::init_logger(
-                        &logger::peer_log_basename(&namespace, &zone),
-                        &cli.log_level,
-                    );
-                    exit_with_error(&e);
-                }
-            };
+            let (transport_cfg, hb_interval, hb_timeout) =
+                match build_peer_settings(poll_ms, batch_window_ms, heartbeat_timeout_ms) {
+                    Ok(settings) => settings,
+                    Err(e) => {
+                        let _logger = logger::init_logger(
+                            &logger::peer_log_basename(&namespace, &zone),
+                            &cli.log_level,
+                        );
+                        exit_with_error(&e);
+                    }
+                };
 
             let basename = logger::peer_log_basename(&namespace, &zone);
             let _logger =
@@ -790,19 +461,16 @@ async fn main() {
         }
         Command::Probe {
             root,
-            mode,
             iterations,
             payload_bytes,
         } => {
             let root_bg = root.clone();
             let res = tokio::task::spawn_blocking(move || {
-                execute_probe(&root_bg, mode, iterations, payload_bytes)
+                execute_probe(&root_bg, iterations, payload_bytes)
             })
             .await;
             match res {
-                Ok(Ok(report)) => {
-                    print_probe_report(&root, mode, iterations, payload_bytes, &report)
-                }
+                Ok(Ok(report)) => print_probe_report(&root, iterations, payload_bytes, &report),
                 Ok(Err(e)) => {
                     eprintln!("Probe failed: {e}");
                     std::process::exit(1);
@@ -822,6 +490,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
     use disk_proxy_lib::config::parse_host_config;
+    use disk_proxy_lib::disk_session::DiskSession;
     use disk_proxy_lib::listener_manager::{MappingManager, ProxyGatewayManager};
     use disk_proxy_lib::protocol::{PEER_CONN_ID_BASE, Role};
     use disk_proxy_lib::proxy::bind_tcp_listener;
@@ -894,11 +563,9 @@ mod tests {
                 zone: "default".to_string(),
                 root: PathBuf::from("/mnt/nas/dp"),
                 namespace: "default".to_string(),
-                mode: CliTransportMode::Slot,
                 poll_ms: None,
                 batch_window_ms: None,
                 heartbeat_timeout_ms: None,
-                no_change_notify: false,
             }
         );
 
@@ -910,15 +577,12 @@ mod tests {
             r"\\bgnas.csc.com.cn\share\disk_proxy",
             "--namespace",
             "team_a",
-            "--mode",
-            "spool",
             "--poll-ms",
             "25",
             "--batch-window-ms",
             "15",
             "--heartbeat-timeout-ms",
             "8000",
-            "--no-change-notify",
             "--log-level",
             "warn",
         ])
@@ -930,11 +594,9 @@ mod tests {
                 zone: "work".to_string(),
                 root: PathBuf::from(r"\\bgnas.csc.com.cn\share\disk_proxy"),
                 namespace: "team_a".to_string(),
-                mode: CliTransportMode::Spool,
                 poll_ms: Some(25),
                 batch_window_ms: Some(15),
                 heartbeat_timeout_ms: Some(8000),
-                no_change_notify: true,
             }
         );
 
@@ -944,7 +606,6 @@ mod tests {
             probe_default.command,
             Command::Probe {
                 root: PathBuf::from("/tmp/nas"),
-                mode: ProbeMode::Both,
                 iterations: 20,
                 payload_bytes: 65536,
             }
@@ -955,8 +616,6 @@ mod tests {
             "probe",
             "--root",
             "/tmp/nas",
-            "--mode",
-            "slot",
             "--iterations",
             "5",
             "--payload-bytes",
@@ -967,21 +626,20 @@ mod tests {
             probe_custom.command,
             Command::Probe {
                 root: PathBuf::from("/tmp/nas"),
-                mode: ProbeMode::Slot,
                 iterations: 5,
                 payload_bytes: 4096,
             }
         );
 
-        // Peer requires --root; invalid modes and unknown flags rejected.
+        // Peer requires --root; unknown flags rejected.
         assert!(Cli::try_parse_from(["disk_proxy", "peer", "work"]).is_err());
         assert!(Cli::try_parse_from(["disk_proxy", "peer", "-c", "a.toml"]).is_err());
         assert!(
-            Cli::try_parse_from(["disk_proxy", "peer", "--root", "/tmp", "--mode", "bogus"])
+            Cli::try_parse_from(["disk_proxy", "peer", "--root", "/tmp", "--unknown-flag"])
                 .is_err()
         );
         assert!(
-            Cli::try_parse_from(["disk_proxy", "probe", "--root", "/tmp", "--mode", "bogus"])
+            Cli::try_parse_from(["disk_proxy", "probe", "--root", "/tmp", "--unknown-flag"])
                 .is_err()
         );
     }
@@ -989,63 +647,35 @@ mod tests {
     #[test]
     fn test_build_peer_settings_validation() {
         let (def_cfg, def_hb_int, def_hb_to) =
-            build_peer_settings(TransportMode::Slot, None, None, None, false)
-                .expect("default peer settings");
+            build_peer_settings(None, None, None).expect("default peer settings");
         let expected_def = TransportTuningConfig::default().to_transport_config();
         assert_eq!(def_cfg, expected_def);
-        assert_eq!(def_cfg.mode, TransportMode::Slot);
         assert_eq!(def_cfg.batch_window, Duration::from_millis(5));
         assert_eq!(def_cfg.poll_interval, Duration::from_millis(10));
         assert_eq!(def_cfg.idle_poll_interval, Duration::from_millis(40));
         assert_eq!(def_hb_int, DEFAULT_HEARTBEAT_INTERVAL);
         assert_eq!(def_hb_to, DEFAULT_HEARTBEAT_TIMEOUT);
 
-        let (cfg, hb_int, hb_to) = build_peer_settings(
-            TransportMode::Spool,
-            Some(80),
-            Some(20),
-            Some(9000),
-            true,
-        )
-        .expect("valid peer settings");
-        assert_eq!(cfg.mode, TransportMode::Spool);
+        let (cfg, hb_int, hb_to) =
+            build_peer_settings(Some(80), Some(20), Some(9000)).expect("valid peer settings");
         assert_eq!(cfg.poll_interval, Duration::from_millis(80));
         assert_eq!(cfg.idle_poll_interval, Duration::from_millis(80));
         assert_eq!(cfg.batch_window, Duration::from_millis(20));
-        assert!(!cfg.enable_change_notify);
         assert_eq!(hb_to, Duration::from_millis(9000));
         assert_eq!(hb_int, Duration::from_millis(1000));
 
-        assert!(build_peer_settings(TransportMode::Slot, Some(0), None, None, false).is_err());
-        assert!(build_peer_settings(TransportMode::Slot, None, None, Some(100), false).is_err());
+        assert!(build_peer_settings(Some(0), None, None).is_err());
+        assert!(build_peer_settings(None, None, Some(100)).is_err());
     }
 
     #[test]
     fn test_execute_probe_cleans_up_temp_subdir() {
         let tmp = TempRoot::new("probe");
 
-        let slot_report =
-            execute_probe(tmp.path(), ProbeMode::Slot, 5, 4096).expect("slot probe succeeds");
-        assert!(slot_report.slot.is_some());
-        assert!(slot_report.spool.is_none());
-        assert_eq!(slot_report.recommended_mode, TransportMode::Slot);
-        assert!(slot_report.recommended_batch_window_ms >= 5);
-        assert!(slot_report.recommended_poll_interval_ms >= 10);
-        assert!(slot_report.recommended_idle_poll_interval_ms >= 40);
-
-        let spool_report =
-            execute_probe(tmp.path(), ProbeMode::Spool, 5, 4096).expect("spool probe succeeds");
-        assert!(spool_report.slot.is_none());
-        assert!(spool_report.spool.is_some());
-        assert_eq!(spool_report.recommended_mode, TransportMode::Spool);
-        assert!(spool_report.recommended_batch_window_ms >= 10);
-        assert!(spool_report.recommended_poll_interval_ms >= 15);
-        assert!(spool_report.recommended_idle_poll_interval_ms >= 50);
-
-        let both_report =
-            execute_probe(tmp.path(), ProbeMode::Both, 5, 4096).expect("both probe succeeds");
-        assert!(both_report.slot.is_some());
-        assert!(both_report.spool.is_some());
+        let report = execute_probe(tmp.path(), 5, 4096).expect("slot probe succeeds");
+        assert!(report.recommended_batch_window_ms >= 5);
+        assert!(report.recommended_poll_interval_ms >= 10);
+        assert!(report.recommended_idle_poll_interval_ms >= 40);
 
         let leftovers: Vec<_> = fs::read_dir(tmp.path())
             .unwrap()
@@ -1104,8 +734,9 @@ mod tests {
         }
     }
 
-    async fn run_multi_zone_hot_reload_and_recovery_for_mode(mode: TransportMode) {
-        let root = TempRoot::new(&format!("runtime_e2e_{mode}"));
+    #[tokio::test]
+    async fn test_multi_zone_host_and_peer_runtime_hot_reload_and_recovery() {
+        let root = TempRoot::new("runtime_e2e");
         let root_str = root.path().to_string_lossy().replace('\\', "\\\\");
 
         let work_echo = spawn_tagged_echo(b"WORK:").await;
@@ -1122,13 +753,11 @@ root_dir = "{root_str}"
 namespace = "rt_test"
 
 [transport]
-mode = "{mode}"
 ctrl_slots = 4
 data_slots = 6
 batch_window_ms = 2
 poll_interval_ms = 5
 idle_poll_interval_ms = 15
-enable_change_notify = false
 heartbeat_interval_ms = 150
 heartbeat_timeout_ms = 800
 takeover_quiesce_ms = 20
@@ -1257,17 +886,8 @@ peer_addr = "{extra_echo}"
     }
 
     #[tokio::test]
-    async fn test_multi_zone_host_and_peer_runtime_hot_reload_and_recovery_slot() {
-        run_multi_zone_hot_reload_and_recovery_for_mode(TransportMode::Slot).await;
-    }
-
-    #[tokio::test]
-    async fn test_multi_zone_host_and_peer_runtime_hot_reload_and_recovery_spool() {
-        run_multi_zone_hot_reload_and_recovery_for_mode(TransportMode::Spool).await;
-    }
-
-    async fn run_zone_wipe_reconnect_for_mode(mode: TransportMode) {
-        let root = TempRoot::new(&format!("zone_wipe_reconnect_{mode}"));
+    async fn test_peer_reconnects_after_zone_wipe_and_fresh_host_at_same_gen() {
+        let root = TempRoot::new("zone_wipe_reconnect");
         let root_str = root.path().to_string_lossy().replace('\\', "\\\\");
         let echo_addr = spawn_tagged_echo(b"WIPE:").await;
         let host_port = reserve_free_port().await;
@@ -1278,13 +898,11 @@ root_dir = "{root_str}"
 namespace = "wipe_ns"
 
 [transport]
-mode = "{mode}"
 ctrl_slots = 4
 data_slots = 6
 batch_window_ms = 2
 poll_interval_ms = 5
 idle_poll_interval_ms = 15
-enable_change_notify = false
 heartbeat_interval_ms = 120
 heartbeat_timeout_ms = 600
 takeover_quiesce_ms = 20
@@ -1333,10 +951,7 @@ peer_addr = "{echo_addr}"
         wait_for_echo(&format!("127.0.0.1:{host_port}"), b"v1", b"WIPE:v1")
             .await
             .unwrap();
-        let meta1 =
-            disk_proxy_lib::disk_session::DiskSession::read_session_meta_with_mode(&zone_dir, mode)
-                .unwrap()
-                .unwrap();
+        let meta1 = DiskSession::read_session_meta(&zone_dir).unwrap().unwrap();
         assert_eq!(meta1.session_gen, 1);
 
         // Shut down Host, wipe the entire zone_dir, and start a fresh Host (again at gen=1,
@@ -1345,10 +960,7 @@ peer_addr = "{echo_addr}"
         fs::remove_dir_all(&zone_dir).unwrap();
 
         let mut host_mgr_2 = HostZoneManager::start_initial(&cfg).await.unwrap();
-        let meta2 =
-            disk_proxy_lib::disk_session::DiskSession::read_session_meta_with_mode(&zone_dir, mode)
-                .unwrap()
-                .unwrap();
+        let meta2 = DiskSession::read_session_meta(&zone_dir).unwrap().unwrap();
         assert_eq!(meta2.session_gen, 1);
         assert_ne!(meta2.host_epoch, meta1.host_epoch);
 
@@ -1360,15 +972,5 @@ peer_addr = "{echo_addr}"
         peer_stop.send_replace(true);
         let _ = timeout(Duration::from_secs(3), peer_handle).await;
         host_mgr_2.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn test_peer_reconnects_after_zone_wipe_and_fresh_host_at_same_gen_slot() {
-        run_zone_wipe_reconnect_for_mode(TransportMode::Slot).await;
-    }
-
-    #[tokio::test]
-    async fn test_peer_reconnects_after_zone_wipe_and_fresh_host_at_same_gen_spool() {
-        run_zone_wipe_reconnect_for_mode(TransportMode::Spool).await;
     }
 }
